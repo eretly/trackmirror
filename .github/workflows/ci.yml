@@ -1,7 +1,4 @@
-/**
- * CI: install, unit tests, production build.
- * Node 22 matches the minimum for Next 15 + native TS test runner via tsx.
- */
+# Install, run unit tests and build the Next.js app on every push/PR.
 name: CI
 
 on:
@@ -9,9 +6,17 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
