@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <title>TrackMirror Connector</title>
+    <style>
+      body {
+        width: 330px;
+        margin: 0;
+        padding: 14px;
+        background: #0b0c10;
+        color: #f4f4f5;
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 13px;
+      }
+      h1 {
+        font-size: 15px;
+        margin: 0 0 6px;
+      }
+      p {
+        margin: 0 0 12px;
+        color: #a1a1aa;
+        font-size: 12px;
+        line-height: 1.4;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 10px;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 6px;
+        margin-bottom: 6px;
+        background: #12141a;
+      }
+      .svc {
+        font-weight: 500;
+      }
+      .ok {
+        color: #34d399;
+        font-weight: 600;
+        font-size: 12px;
+      }
+      .pending {
+        color: #fbbf24;
+        font-weight: 600;
+        font-size: 12px;
+      }
+      .err {
+        color: #f87171;
+        font-weight: 600;
+        font-size: 12px;
+      }
+      .wait {
+        color: #71717a;
+        font-size: 12px;
+      }
+      button {
+        width: 100%;
+        margin-top: 8px;
+        padding: 9px 12px;
+        border: 0;
+        border-radius: 6px;
+        background: #fbbf24;
+        color: #09090b;
+        font-weight: 600;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #fcd34d;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+      #status {
+        margin-top: 9px;
+        font-size: 11px;
+        color: #a1a1aa;
+        line-height: 1.4;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>TrackMirror Connector</h1>
+    <p>
+      Всё работает автоматически: держите открытой вкладку нужного сервиса — сессии сами
+      синхронизируются с TrackMirror.
+    </p>
+    <div class="row">
+      <span class="svc">Spotify Web</span>
+      <span id="st-spotify" class="wait">Проверка…</span>
+    </div>
+    <div class="row">
+      <span class="svc">Tidal Web</span>
+      <span id="st-tidal" class="wait">Проверка…</span>
+    </div>
+    <div class="row">
+      <span class="svc">Deezer Web</span>
+      <span id="st-deezer" class="wait">Проверка…</span>
+    </div>
+    <div class="row">
+      <span class="svc">Яндекс Музыка</span>
+      <span id="st-yandex" class="wait">Проверка…</span>
+    </div>
+    <button id="send-btn" type="button">Обновить вручную</button>
+    <div id="status"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>
