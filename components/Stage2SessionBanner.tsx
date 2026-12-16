@@ -181,7 +181,7 @@ export default function Stage2SessionBanner({
             <span>
               В кэше {targetLabel} осталось{' '}
               <strong className="text-amber-300">{foreignCachedCount}</strong> совпадений из чужого
-              каталога (Deezer / iTunes), сохранённых ранее.
+              каталога (например, Deezer), сохранённых ранее.
             </span>
           </div>
 

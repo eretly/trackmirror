@@ -6,7 +6,11 @@ import {
   extractDeezerArl,
   extractDeezerFavoriteIdsFromResponse,
   fetchSpotifyWithFallback,
-  mergeSetCookiesToHeader,
+  getOrInitDeezerSession,
+  getSpotifyTokenHint,
+  invalidateDeezerSessionCache,
+  invalidateSpotifyTokenHint,
+  mapWithConcurrency,
   parseRetryAfterMs,
 } from '@/lib/transfer-helpers';
 import { TargetService } from '@/lib/types';
@@ -37,21 +41,14 @@ export async function POST(req: NextRequest) {
       if (!arl) {
         return NextResponse.json({ authError: 'Не распознан cookie arl Deezer.' });
       }
-      const initCall = await callDeezerGatewayWithFetch('deezer.getUserData', '', `arl=${arl}`);
-      const dzUser = initCall.json?.results?.USER;
-      const dzUserId = Number(dzUser?.USER_ID || 0);
-      const apiToken = String(initCall.json?.results?.checkForm || '');
-      const sessionId = initCall.json?.results?.SESSION_ID
-        ? String(initCall.json.results.SESSION_ID)
-        : null;
-      const lovedTracksId = dzUser?.LOVEDTRACKS_ID ? String(dzUser.LOVEDTRACKS_ID) : null;
-      const cookieHeader = mergeSetCookiesToHeader(initCall.setCookies, arl, sessionId);
-
-      if (!dzUserId || !apiToken) {
-        return NextResponse.json({
-          authError: 'Сессия Deezer (arl) истекла. Войдите в deezer.com и обновите сессию.',
-        });
+      const sessRes = await getOrInitDeezerSession(arl);
+      if (!sessRes.ok) {
+        if ('error' in sessRes) {
+          return NextResponse.json({ error: sessRes.error }, { status: sessRes.status });
+        }
+        return NextResponse.json({ authError: sessRes.authError });
       }
+      let { dzUserId, apiToken, lovedTracksId, cookieHeader } = sessRes.session;
 
       if (step === 'list') {
         const allIds = new Set<string>();
@@ -103,17 +100,28 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ trackIds: Array.from(allIds) });
       }
 
-      // step === 'remove'
       if (trackIds.length === 0) {
         return NextResponse.json({ removed: 0, failedIds: [] });
       }
 
-      const batchOutcome = await executeDeezerRemoveFavorite(
+      let batchOutcome = await executeDeezerRemoveFavorite(
         trackIds,
         lovedTracksId,
         apiToken,
         cookieHeader
       );
+      if (batchOutcome.tokenInvalid) {
+        const refreshed = await getOrInitDeezerSession(arl, true);
+        if (refreshed.ok) {
+          ({ dzUserId, apiToken, lovedTracksId, cookieHeader } = refreshed.session);
+          batchOutcome = await executeDeezerRemoveFavorite(
+            trackIds,
+            lovedTracksId,
+            apiToken,
+            cookieHeader
+          );
+        }
+      }
       if (batchOutcome.rateLimited) {
         return NextResponse.json({
           removed: 0,
@@ -123,6 +131,7 @@ export async function POST(req: NextRequest) {
         });
       }
       if (batchOutcome.authError) {
+        invalidateDeezerSessionCache(arl);
         return NextResponse.json({
           removed: 0,
           failedIds: trackIds,
@@ -130,7 +139,6 @@ export async function POST(req: NextRequest) {
         });
       }
       if (batchOutcome.ok) {
-        // Also best-effort clean lovedTracksId playlist if it still mirrors old entries
         if (lovedTracksId) {
           await callDeezerGatewayWithFetch('playlist.removeSongs', apiToken, cookieHeader, {
             playlist_id: lovedTracksId,
@@ -140,7 +148,6 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ removed: trackIds.length, failedIds: [] });
       }
 
-      // Per-track fallback if bulk batch failed
       let removed = 0;
       const failedIds: string[] = [];
       for (const id of trackIds) {
@@ -163,7 +170,7 @@ export async function POST(req: NextRequest) {
         } else {
           failedIds.push(id);
         }
-        await sleep(110);
+        await sleep(50);
       }
 
       return NextResponse.json({ removed, failedIds });
@@ -171,6 +178,15 @@ export async function POST(req: NextRequest) {
 
     if (service === 'spotify') {
       const token = extractBearerToken(rawToken) || rawToken;
+      const hint = getSpotifyTokenHint(token);
+      const fetchOpts = {
+        preferClientToken: hint.preferClientToken,
+        timeoutMs: 6500,
+        onClientTokenNeeded: () => {
+          hint.preferClientToken = true;
+          hint.updatedAt = Date.now();
+        },
+      };
 
       if (step === 'list') {
         const allIds: string[] = [];
@@ -180,9 +196,12 @@ export async function POST(req: NextRequest) {
             nextUrl,
             { method: 'GET' },
             token,
-            clientToken
+            clientToken,
+            fetch,
+            fetchOpts
           );
           if (res.status === 401 || res.status === 403) {
+            invalidateSpotifyTokenHint(token);
             return NextResponse.json({
               authError: `Сессия Spotify отклонена (${res.status}). Обновите вкладку open.spotify.com.`,
             });
@@ -209,21 +228,37 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ removed: 0, failedIds: [] });
       }
       const uris = trackIds.map((id) => `spotify:track:${id}`).join(',');
+      const libraryDelUrl = `https://api.spotify.com/v1/me/library?uris=${encodeURIComponent(uris)}`;
+      const tracksDelUrl = `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(trackIds.join(','))}`;
+
+      const firstMode = hint.endpointMode === 'tracks' ? 'tracks' : 'library';
       let delRes = await fetchSpotifyWithFallback(
-        `https://api.spotify.com/v1/me/library?uris=${encodeURIComponent(uris)}`,
+        firstMode === 'tracks' ? tracksDelUrl : libraryDelUrl,
         { method: 'DELETE' },
         token,
-        clientToken
+        clientToken,
+        fetch,
+        fetchOpts
       );
       if (delRes.status === 400 || delRes.status === 404) {
         delRes = await fetchSpotifyWithFallback(
-          `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(trackIds.join(','))}`,
+          firstMode === 'tracks' ? libraryDelUrl : tracksDelUrl,
           { method: 'DELETE' },
           token,
-          clientToken
+          clientToken,
+          fetch,
+          fetchOpts
         );
+        if (delRes.ok) {
+          hint.endpointMode = firstMode === 'tracks' ? 'library' : 'tracks';
+          hint.updatedAt = Date.now();
+        }
+      } else if (delRes.ok && !hint.endpointMode) {
+        hint.endpointMode = firstMode;
+        hint.updatedAt = Date.now();
       }
       if (delRes.status === 401 || delRes.status === 403) {
+        invalidateSpotifyTokenHint(token);
         return NextResponse.json({
           authError: `Сессия Spotify отклонена (${delRes.status}). Обновите вкладку open.spotify.com.`,
         });
@@ -269,29 +304,49 @@ export async function POST(req: NextRequest) {
 
       let removed = 0;
       const failedIds: string[] = [];
-      for (const id of trackIds) {
+      let authExpired = false;
+      let rateLimitMs = 0;
+
+      await mapWithConcurrency(trackIds, 4, async (id) => {
+        if (authExpired || rateLimitMs > 0) {
+          failedIds.push(id);
+          return;
+        }
         const delRes = await fetch(
           `https://api.tidal.com/v1/users/${encodeURIComponent(userId)}/favorites/tracks/${encodeURIComponent(id)}?countryCode=${encodeURIComponent(countryCode)}`,
           { method: 'DELETE', headers: baseHeaders, cache: 'no-store' }
         );
         if (delRes.status === 401 || delRes.status === 403) {
-          return NextResponse.json({
-            removed,
-            failedIds,
-            authError: 'Сессия Tidal истекла. Переподключите сессию.',
-          });
+          authExpired = true;
+          failedIds.push(id);
+          return;
         }
         if (delRes.status === 429) {
-          return NextResponse.json({
-            removed,
-            failedIds,
-            rateLimited: true,
-            retryAfterMs: parseRetryAfterMs(delRes.headers.get('retry-after'), 4000),
-          });
+          rateLimitMs = Math.max(
+            rateLimitMs,
+            parseRetryAfterMs(delRes.headers.get('retry-after'), 4000)
+          );
+          failedIds.push(id);
+          return;
         }
         if (delRes.ok) removed++;
         else failedIds.push(id);
-        await sleep(120);
+      });
+
+      if (authExpired) {
+        return NextResponse.json({
+          removed,
+          failedIds,
+          authError: 'Сессия Tidal истекла. Переподключите сессию.',
+        });
+      }
+      if (rateLimitMs > 0) {
+        return NextResponse.json({
+          removed,
+          failedIds,
+          rateLimited: true,
+          retryAfterMs: rateLimitMs,
+        });
       }
       return NextResponse.json({ removed, failedIds });
     }

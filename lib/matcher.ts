@@ -37,6 +37,10 @@ const ALBUM_EDITION_DASH_RE =
 const NEUTRAL_ORIGINAL_VERSION_RE =
   /^(?:original(?:\s+(?:mix|version|edit))?|album\s+version(?:\s+(?:explicit|clean))?|studio\s+version|main\s+version|lp\s+version|single\s+version|explicit(?:\s+version)?|clean(?:\s+version)?|standart|standard)$/i;
 const PRODUCER_TAG_RE = /^(?:prod\.?(?:\s+by)?)\s+/i;
+const VS_TAG_RE = /^vs\.?\s+(.+)$/i;
+const SITE_WATERMARK_RE =
+  /^(?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|ru|net|org|uz|kz|ua|info|cc|me|su|club|top|pro|mp3)\b$/i;
+const TRAILING_VER_RE = /\bver\.?\b/i;
 
 export function stripAlbumEditionTags(albumTitle: string | null | undefined): string {
   if (!albumTitle) return '';
@@ -69,7 +73,7 @@ export function extractBracketSegments(text: string): { clean: string; brackets:
     .replace(/\s+/g, ' ')
     .trim();
 
-  // Also check trailing " - Remastered 2011" or " - Slowed + Reverb"
+  // Also check trailing " - Remastered 2011", " - Slowed + Reverb", " - prod. by ...", " - Vs ..."
   const dashSplit = clean.split(/\s+[-–—]\s+/);
   if (dashSplit.length > 1) {
     const tail = dashSplit[dashSplit.length - 1].trim();
@@ -79,7 +83,11 @@ export function extractBracketSegments(text: string): { clean: string; brackets:
       ACOUSTIC_RE.test(tail) ||
       INSTRUMENTAL_RE.test(tail) ||
       REMASTER_RE.test(tail) ||
-      REMIX_RE.test(tail)
+      REMIX_RE.test(tail) ||
+      PRODUCER_TAG_RE.test(tail) ||
+      FEAT_RE.test(tail) ||
+      VS_TAG_RE.test(tail) ||
+      TRAILING_VER_RE.test(tail)
     ) {
       brackets.push(tail);
       return {
@@ -105,17 +113,18 @@ export function parseTrackTitleAndVersion(
   const versionTokens: string[] = [];
 
   for (const seg of brackets) {
-    const featMatch = seg.match(FEAT_RE);
+    const trimmedSeg = seg.trim();
+    const featMatch = trimmedSeg.match(FEAT_RE);
     if (featMatch) {
       const splitArtists = featMatch[1]
         .split(/,|&|\band\b/i)
         .map((a) => normalizeText(a))
         .filter(Boolean);
       featuredArtists.push(...splitArtists);
-    } else if (PRODUCER_TAG_RE.test(seg)) {
-      // ignore producer credits like "(prod. NOYY)" when checking version parity
+    } else if (PRODUCER_TAG_RE.test(trimmedSeg) || SITE_WATERMARK_RE.test(trimmedSeg)) {
+      // ignore producer credits like "(prod. NOYY)" and MP3 site tags like "[Yoshlar.com]"
     } else {
-      const normSeg = normalizeText(seg);
+      const normSeg = normalizeText(trimmedSeg);
       if (normSeg && !NEUTRAL_ORIGINAL_VERSION_RE.test(normSeg)) {
         versionTokens.push(normSeg);
       }
@@ -379,7 +388,32 @@ export function scoreCandidateMatch(
   const warnings: string[] = [];
 
   // 1. Base Title Score (0..30)
-  const titleSim = tokenOverlapSimilarity(srcMeta.baseTitle, candMeta.baseTitle);
+  // Compute symmetric check across "(tag)" vs "- tag" formatting when special version tags agree
+  const srcHasSpecial =
+    srcMeta.isSpeedMod ||
+    srcMeta.isLive ||
+    srcMeta.isAcoustic ||
+    srcMeta.isInstrumental ||
+    srcMeta.isRemixOrEdit;
+  const candHasSpecial =
+    candMeta.isSpeedMod ||
+    candMeta.isLive ||
+    candMeta.isAcoustic ||
+    candMeta.isInstrumental ||
+    candMeta.isRemixOrEdit;
+
+  let titleSim = tokenOverlapSimilarity(srcMeta.baseTitle, candMeta.baseTitle);
+  const fullSrcCombined = normalizeText([source.title, source.version].filter(Boolean).join(' '));
+  const fullCandCombined = normalizeText(
+    [candidate.title, candidate.version].filter(Boolean).join(' ')
+  );
+  if (fullSrcCombined && fullCandCombined && srcHasSpecial === candHasSpecial) {
+    const fullTitleSim = tokenOverlapSimilarity(fullSrcCombined, fullCandCombined);
+    if (fullTitleSim >= 0.96) {
+      titleSim = Math.max(titleSim, fullTitleSim);
+    }
+  }
+
   const titleScore = Math.round(titleSim * 30);
   if (titleSim >= 0.96) {
     reasons.push(
@@ -394,38 +428,51 @@ export function scoreCandidateMatch(
   // 2. Artist Score (0..25)
   const normalizeArtistToken = (s: string) =>
     normalizeText(s).replace(/\b(?:mc|мс)\b/g, 'mc');
+  const artistsMatchPair = (aRaw: string, bRaw: string): boolean => {
+    const sa = normalizeArtistToken(aRaw);
+    const ca = normalizeArtistToken(bRaw);
+    if (!sa || !ca) return false;
+    const saLat = transliterateCyrillic(sa).toLowerCase();
+    const caLat = transliterateCyrillic(ca).toLowerCase();
+    const saCompact = sa.replace(/\s+/g, '');
+    const caCompact = ca.replace(/\s+/g, '');
+    const saLatCompact = saLat.replace(/\s+/g, '');
+    const caLatCompact = caLat.replace(/\s+/g, '');
+    if (
+      ca === sa ||
+      ca.includes(sa) ||
+      sa.includes(ca) ||
+      caLat === saLat ||
+      caLat.includes(saLat) ||
+      saLat.includes(caLat) ||
+      (saCompact.length >= 4 && (caCompact === saCompact || caLatCompact === saLatCompact))
+    ) {
+      return true;
+    }
+    const involveCyrillic = hasCyrillic(sa) || hasCyrillic(ca);
+    if (involveCyrillic) {
+      const saPhon = toPhoneticRoman(sa);
+      const caPhon = toPhoneticRoman(ca);
+      if (saPhon && caPhon) {
+        const saPhonCompact = saPhon.replace(/\s+/g, '');
+        const caPhonCompact = caPhon.replace(/\s+/g, '');
+        return (
+          caPhon === saPhon ||
+          caPhon.includes(saPhon) ||
+          saPhon.includes(caPhon) ||
+          (saPhonCompact.length >= 4 && caPhonCompact === saPhonCompact) ||
+          softPhoneticTokenSimilarity(saPhon, caPhon) >= 0.8
+        );
+      }
+    }
+    return false;
+  };
+
   const srcArtists = [...source.artists.map(normalizeArtistToken), ...srcMeta.featuredArtists].filter(Boolean);
   const candArtists = [...candidate.artists.map(normalizeArtistToken), ...candMeta.featuredArtists].filter(Boolean);
   let artistMatches = 0;
   for (const sa of srcArtists) {
-    const saLat = transliterateCyrillic(sa).toLowerCase();
-    const saPhon = toPhoneticRoman(sa);
-    const involveCyrillic = hasCyrillic(sa) || candArtists.some((ca) => hasCyrillic(ca));
-    if (
-      candArtists.some((ca) => {
-        const caLat = transliterateCyrillic(ca).toLowerCase();
-        const caPhon = toPhoneticRoman(ca);
-        if (
-          ca === sa ||
-          ca.includes(sa) ||
-          sa.includes(ca) ||
-          caLat === saLat ||
-          caLat.includes(saLat) ||
-          saLat.includes(caLat)
-        ) {
-          return true;
-        }
-        if (involveCyrillic && saPhon && caPhon) {
-          return (
-            caPhon === saPhon ||
-            caPhon.includes(saPhon) ||
-            saPhon.includes(caPhon) ||
-            softPhoneticTokenSimilarity(saPhon, caPhon) >= 0.8
-          );
-        }
-        return false;
-      })
-    ) {
+    if (candArtists.some((ca) => artistsMatchPair(sa, ca))) {
       artistMatches++;
     }
   }
@@ -437,22 +484,29 @@ export function scoreCandidateMatch(
     warnings.push('Исполнитель не совпадает');
   }
 
+  // Verify battle "(vs Opponent)" consistency so "(vs. KLAVA BRAVO)" never silently matches a solo track
+  const extractVsOpponents = (tokens: string[]): string[] =>
+    tokens
+      .map((t) => t.match(VS_TAG_RE)?.[1]?.trim() || '')
+      .filter(Boolean);
+  const srcVs = extractVsOpponents(srcMeta.versionTokens);
+  const candVs = extractVsOpponents(candMeta.versionTokens);
+  const missingSrcVs = srcVs.filter(
+    (opp) => ![...candArtists, ...candVs].some((poolItem) => artistsMatchPair(opp, poolItem))
+  );
+  const missingCandVs = candVs.filter(
+    (opp) => ![...srcArtists, ...srcVs].some((poolItem) => artistsMatchPair(opp, poolItem))
+  );
+  const hasVsConflict = missingSrcVs.length > 0 || missingCandVs.length > 0;
+
   // 3. Version Parity (-45 to +20) — Core 1-to-1 discipline
   let versionScore = 0;
-  const srcHasSpecial =
-    srcMeta.isSpeedMod ||
-    srcMeta.isLive ||
-    srcMeta.isAcoustic ||
-    srcMeta.isInstrumental ||
-    srcMeta.isRemixOrEdit;
-  const candHasSpecial =
-    candMeta.isSpeedMod ||
-    candMeta.isLive ||
-    candMeta.isAcoustic ||
-    candMeta.isInstrumental ||
-    candMeta.isRemixOrEdit;
 
-  if (!srcHasSpecial && !candHasSpecial) {
+  if (hasVsConflict) {
+    versionScore = -35;
+    const missingDesc = [...missingSrcVs, ...missingCandVs].join(', ');
+    warnings.push(`Конфликт участников баттла (vs ${missingDesc})`);
+  } else if (!srcHasSpecial && !candHasSpecial) {
     if (srcMeta.isRemaster === candMeta.isRemaster) {
       versionScore = 20;
       reasons.push(srcMeta.isRemaster ? 'Обе версии: ремастер' : 'Версия 1-в-1: оригинал');
@@ -622,10 +676,34 @@ export function scoreCandidateMatch(
     durationScore <= -15 ||
     (coverVisualScore !== null && coverVisualScore < 48);
 
-  if (
+  const yearConsistentForRebrand =
+    !source.releaseYear ||
+    !candidate.releaseYear ||
+    Math.abs(source.releaseYear - candidate.releaseYear) <= 1;
+  const isCoverVerifiedRebrand =
+    artistRatio === 0 &&
+    srcMeta.baseTitle.length >= 4 &&
+    titleSim >= 0.98 &&
+    versionScore === 20 &&
+    baseAlbumSim >= 0.9 &&
+    Boolean(candBaseAlbum && candBaseAlbum.length >= 4) &&
+    durationScore === 10 &&
+    yearConsistentForRebrand &&
+    coverVisualScore !== null &&
+    coverVisualScore >= 90 &&
+    !hasCriticalWarning;
+
+  if (isCoverVerifiedRebrand) {
+    reasons.push('Релиз подтверждён по названию, альбому, длительности и обложке (смена имени артиста)');
+  }
+
+  if (titleSim < 0.2 && !isrcExact) {
+    totalScore = Math.min(totalScore, 35);
+    status = 'missing';
+  } else if (
     totalScore >= 82 &&
     !hasCriticalWarning &&
-    (artistRatio > 0 || isrcExact) &&
+    (artistRatio > 0 || isrcExact || isCoverVerifiedRebrand) &&
     titleSim >= 0.7
   ) {
     status = 'exact';

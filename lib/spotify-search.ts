@@ -43,12 +43,37 @@ let cachedHash: { value: string; expiresAt: number } = {
 
 let cachedAnonymousClientToken: { value: string; expiresAt: number } | null = null;
 let webApiCooldownUntil = 0;
+let inFlightClientToken: Promise<string | null> | null = null;
+let inFlightHashRefresh: Promise<string> | null = null;
+const inFlightSearchQueries = new Map<string, Promise<SpotifySearchResult>>();
 
 export function resetSpotifySearchStateForTests() {
   searchCache.clear();
+  inFlightSearchQueries.clear();
   cachedHash = { value: DEFAULT_SEARCH_TRACKS_HASH, expiresAt: 0 };
   cachedAnonymousClientToken = null;
+  inFlightClientToken = null;
+  inFlightHashRefresh = null;
   webApiCooldownUntil = 0;
+}
+
+async function fetchSpotifyTimeout(
+  url: string,
+  init: RequestInit,
+  fetchImpl: typeof fetch,
+  timeoutMs = 5500
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchImpl(url, {
+      ...init,
+      signal: init.signal || controller.signal,
+      cache: 'no-store',
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function isSpotifyWebApiInCooldown(nowMs = Date.now()): boolean {
@@ -202,45 +227,59 @@ export async function getSpotifyWebClientToken(
     return cachedAnonymousClientToken.value;
   }
 
-  try {
-    const res = await fetchImpl('https://clienttoken.spotify.com/v1/clienttoken', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'User-Agent': DEFAULT_CHROME_UA,
-      },
-      body: JSON.stringify({
-        client_data: {
-          client_version: '1.2.52.442.g356e1793',
-          client_id: 'd8a5ed958d274c2e8ee717e6a4b0971d',
-          js_sdk_data: {
-            device_brand: 'unknown',
-            device_model: 'unknown',
-            os: 'windows',
-            os_version: 'NT 10.0',
-            device_id: 'trackmirror-web',
-            device_type: 'computer',
-          },
-        },
-      }),
-      cache: 'no-store',
-    });
-    if (!res.ok) return null;
-    const json = (await res.json().catch(() => null)) as {
-      granted_token?: { token?: string; expires_after_seconds?: number };
-    } | null;
-    const token = json?.granted_token?.token;
-    if (!token) return null;
-    const ttlSec = Math.min(3600, Math.max(300, json?.granted_token?.expires_after_seconds || 1800));
-    cachedAnonymousClientToken = {
-      value: token,
-      expiresAt: Date.now() + ttlSec * 1000,
-    };
-    return token;
-  } catch {
-    return null;
+  if (inFlightClientToken) {
+    return inFlightClientToken;
   }
+
+  inFlightClientToken = (async () => {
+    try {
+      const res = await fetchSpotifyTimeout(
+        'https://clienttoken.spotify.com/v1/clienttoken',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'User-Agent': DEFAULT_CHROME_UA,
+          },
+          body: JSON.stringify({
+            client_data: {
+              client_version: '1.2.52.442.g356e1793',
+              client_id: 'd8a5ed958d274c2e8ee717e6a4b0971d',
+              js_sdk_data: {
+                device_brand: 'unknown',
+                device_model: 'unknown',
+                os: 'windows',
+                os_version: 'NT 10.0',
+                device_id: 'trackmirror-web',
+                device_type: 'computer',
+              },
+            },
+          }),
+        },
+        fetchImpl,
+        4500
+      );
+      if (!res.ok) return null;
+      const json = (await res.json().catch(() => null)) as {
+        granted_token?: { token?: string; expires_after_seconds?: number };
+      } | null;
+      const token = json?.granted_token?.token;
+      if (!token) return null;
+      const ttlSec = Math.min(3600, Math.max(300, json?.granted_token?.expires_after_seconds || 1800));
+      cachedAnonymousClientToken = {
+        value: token,
+        expiresAt: Date.now() + ttlSec * 1000,
+      };
+      return token;
+    } catch {
+      return null;
+    } finally {
+      inFlightClientToken = null;
+    }
+  })();
+
+  return inFlightClientToken;
 }
 
 export async function getSpotifySearchTracksHash(
@@ -250,48 +289,60 @@ export async function getSpotifySearchTracksHash(
   if (!forceRefresh && cachedHash.expiresAt > Date.now()) {
     return cachedHash.value;
   }
-  try {
-    const htmlRes = await fetchImpl('https://open.spotify.com/', {
-      headers: { 'User-Agent': DEFAULT_CHROME_UA },
-      cache: 'no-store',
-    });
-    if (!htmlRes.ok) return cachedHash.value;
-    const html = await htmlRes.text();
-    const mainJsUrl = html.match(
-      /src="(https:\/\/open\.spotifycdn\.com\/cdn\/build\/web-player\/web-player[^"]+\.js)"/
-    )?.[1];
-    if (!mainJsUrl) return cachedHash.value;
+  if (!forceRefresh && inFlightHashRefresh) {
+    return inFlightHashRefresh;
+  }
 
-    const mainJs = await (await fetchImpl(mainJsUrl, { cache: 'no-store' })).text();
-    const directMatch = mainJs.match(
-      /["']searchTracks["']\s*,\s*["']query["']\s*,\s*["']([a-f0-9]{64})["']/
-    );
-    if (directMatch?.[1]) {
-      cachedHash = { value: directMatch[1], expiresAt: Date.now() + 6 * 60 * 60 * 1000 };
-      return cachedHash.value;
-    }
+  inFlightHashRefresh = (async () => {
+    try {
+      const htmlRes = await fetchSpotifyTimeout(
+        'https://open.spotify.com/',
+        { headers: { 'User-Agent': DEFAULT_CHROME_UA } },
+        fetchImpl,
+        5000
+      );
+      if (!htmlRes.ok) return cachedHash.value;
+      const html = await htmlRes.text();
+      const mainJsUrl = html.match(
+        /src="(https:\/\/open\.spotifycdn\.com\/cdn\/build\/web-player\/web-player[^"]+\.js)"/
+      )?.[1];
+      if (!mainJsUrl) return cachedHash.value;
 
-    const searchChunkPair = mainJs.match(/(\d+)\s*:\s*["']xpui-routes-search["']/);
-    if (searchChunkPair?.[1]) {
-      const chunkId = searchChunkPair[1];
-      const hashMatch = mainJs.match(new RegExp(`\\b${chunkId}\\s*:\\s*["']([a-f0-9]{8,16})["']`));
-      if (hashMatch?.[1]) {
-        const chunkUrl = `https://open.spotifycdn.com/cdn/build/web-player/xpui-routes-search.${hashMatch[1]}.js`;
-        const chunkJs = await (await fetchImpl(chunkUrl, { cache: 'no-store' })).text();
-        const opMatch = chunkJs.match(
-          /["']searchTracks["']\s*,\s*["']query["']\s*,\s*["']([a-f0-9]{64})["']/
-        );
-        if (opMatch?.[1]) {
-          cachedHash = { value: opMatch[1], expiresAt: Date.now() + 6 * 60 * 60 * 1000 };
-          return cachedHash.value;
+      const mainJs = await (await fetchSpotifyTimeout(mainJsUrl, {}, fetchImpl, 5000)).text();
+      const directMatch = mainJs.match(
+        /["']searchTracks["']\s*,\s*["']query["']\s*,\s*["']([a-f0-9]{64})["']/
+      );
+      if (directMatch?.[1]) {
+        cachedHash = { value: directMatch[1], expiresAt: Date.now() + 6 * 60 * 60 * 1000 };
+        return cachedHash.value;
+      }
+
+      const searchChunkPair = mainJs.match(/(\d+)\s*:\s*["']xpui-routes-search["']/);
+      if (searchChunkPair?.[1]) {
+        const chunkId = searchChunkPair[1];
+        const hashMatch = mainJs.match(new RegExp(`\\b${chunkId}\\s*:\\s*["']([a-f0-9]{8,16})["']`));
+        if (hashMatch?.[1]) {
+          const chunkUrl = `https://open.spotifycdn.com/cdn/build/web-player/xpui-routes-search.${hashMatch[1]}.js`;
+          const chunkJs = await (await fetchSpotifyTimeout(chunkUrl, {}, fetchImpl, 5000)).text();
+          const opMatch = chunkJs.match(
+            /["']searchTracks["']\s*,\s*["']query["']\s*,\s*["']([a-f0-9]{64})["']/
+          );
+          if (opMatch?.[1]) {
+            cachedHash = { value: opMatch[1], expiresAt: Date.now() + 6 * 60 * 60 * 1000 };
+            return cachedHash.value;
+          }
         }
       }
+    } catch {
+      // Keep existing hash fallback
+    } finally {
+      inFlightHashRefresh = null;
     }
-  } catch {
-    // Keep existing hash fallback
-  }
-  cachedHash = { value: cachedHash.value, expiresAt: Date.now() + 30 * 60 * 1000 };
-  return cachedHash.value;
+    cachedHash = { value: cachedHash.value, expiresAt: Date.now() + 30 * 60 * 1000 };
+    return cachedHash.value;
+  })();
+
+  return inFlightHashRefresh;
 }
 
 async function querySpotifyPathfinder(
@@ -322,31 +373,35 @@ async function querySpotifyPathfinder(
       headers['client-token'] = effectiveClientToken;
     }
 
-    return fetchImpl('https://api-partner.spotify.com/pathfinder/v1/query', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        variables: {
-          searchTerm: query,
-          offset: 0,
-          limit: 12,
-          numberOfTopResults: 5,
-          includeAudiobooks: false,
-          includePreReleases: false,
-          includeAlbumPreReleases: false,
-          includeAuthors: false,
-          includeEpisodeContentRatingsV2: false,
-        },
-        operationName: 'searchTracks',
-        extensions: {
-          persistedQuery: {
-            version: 1,
-            sha256Hash: opHash,
+    return fetchSpotifyTimeout(
+      'https://api-partner.spotify.com/pathfinder/v1/query',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          variables: {
+            searchTerm: query,
+            offset: 0,
+            limit: 15,
+            numberOfTopResults: 5,
+            includeAudiobooks: false,
+            includePreReleases: false,
+            includeAlbumPreReleases: false,
+            includeAuthors: false,
+            includeEpisodeContentRatingsV2: false,
           },
-        },
-      }),
-      cache: 'no-store',
-    });
+          operationName: 'searchTracks',
+          extensions: {
+            persistedQuery: {
+              version: 1,
+              sha256Hash: opHash,
+            },
+          },
+        }),
+      },
+      fetchImpl,
+      5500
+    );
   };
 
   let res = await runOnce(hash);
@@ -397,7 +452,9 @@ async function querySpotifyRestSearch(
   retryAfterMs?: number;
 }> {
   const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(query)}&type=track&limit=10`;
-  const res = await fetchSpotifyWithFallback(url, { method: 'GET' }, token, clientToken, fetchImpl);
+  const res = await fetchSpotifyWithFallback(url, { method: 'GET' }, token, clientToken, fetchImpl, {
+    timeoutMs: 5000,
+  });
   if (res.status === 429) {
     const retryMs = parseRetryAfterMs(res.headers.get('retry-after'), 8000);
     webApiCooldownUntil = Date.now() + Math.min(45_000, Math.max(5000, retryMs));
@@ -433,78 +490,95 @@ export async function searchSpotifyCatalog(
   if (cached) return { items: cached };
 
   const fetchImpl = opts.fetchImpl || fetch;
-  const isIsrcQuery = /^isrc:/i.test(cleanQuery);
+  const dedupeKey = fetchImpl === fetch ? `${cacheKey}:${token.slice(-10)}` : null;
+  if (dedupeKey && inFlightSearchQueries.has(dedupeKey)) {
+    return inFlightSearchQueries.get(dedupeKey)!;
+  }
 
-  // For non-ISRC queries with Web Player tokens, prefer Pathfinder first (bypasses strict Developer API /v1/search 429 limits).
-  if (!isIsrcQuery) {
-    try {
-      const pf = await querySpotifyPathfinder(cleanQuery, token, opts.clientToken, fetchImpl);
-      if (pf.ok) {
-        if (pf.items.length > 0) setCachedSearch(cacheKey, pf.items);
-        return { items: pf.items };
-      }
-      if (pf.status === 401) {
-        return { items: [], authExpired: true };
-      }
-      if (!isSpotifyWebApiInCooldown()) {
-        const rest = await querySpotifyRestSearch(cleanQuery, token, opts.clientToken, fetchImpl);
-        if (rest.ok) {
-          if (rest.items.length > 0) setCachedSearch(cacheKey, rest.items);
-          return { items: rest.items };
+  const runSearch = async (): Promise<SpotifySearchResult> => {
+    const isIsrcQuery = /^isrc:/i.test(cleanQuery);
+
+    // For non-ISRC queries with Web Player tokens, prefer Pathfinder first (bypasses strict Developer API /v1/search 429 limits).
+    if (!isIsrcQuery) {
+      try {
+        const pf = await querySpotifyPathfinder(cleanQuery, token, opts.clientToken, fetchImpl);
+        if (pf.ok) {
+          if (pf.items.length > 0) setCachedSearch(cacheKey, pf.items);
+          return { items: pf.items };
         }
-        if (rest.status === 401) return { items: [], authExpired: true };
-        if (rest.status === 429 || pf.status === 429) {
+        if (pf.status === 401) {
+          return { items: [], authExpired: true };
+        }
+        if (!isSpotifyWebApiInCooldown()) {
+          const rest = await querySpotifyRestSearch(cleanQuery, token, opts.clientToken, fetchImpl);
+          if (rest.ok) {
+            if (rest.items.length > 0) setCachedSearch(cacheKey, rest.items);
+            return { items: rest.items };
+          }
+          if (rest.status === 401) return { items: [], authExpired: true };
+          if (rest.status === 429 || pf.status === 429) {
+            return {
+              items: [],
+              rateLimited: true,
+              retryAfterMs: Math.min(8000, rest.retryAfterMs || pf.retryAfterMs || 4000),
+            };
+          }
+        } else if (pf.status === 429) {
           return {
             items: [],
             rateLimited: true,
-            retryAfterMs: Math.min(8000, rest.retryAfterMs || pf.retryAfterMs || 4000),
+            retryAfterMs: Math.min(8000, pf.retryAfterMs || 4000),
           };
         }
-      } else if (pf.status === 429) {
+        return { items: [] };
+      } catch {
+        // Fall through to REST attempt if not in cooldown
+      }
+    }
+
+    // ISRC queries (or fallback when Pathfinder errored)
+    if (isSpotifyWebApiInCooldown()) {
+      // Do not throw rateLimited on optional Tier 1 ISRC when REST API is already cooling down;
+      // let subsequent text tiers run via Pathfinder.
+      return { items: [] };
+    }
+
+    try {
+      const rest = await querySpotifyRestSearch(cleanQuery, token, opts.clientToken, fetchImpl);
+      if (rest.ok) {
+        if (rest.items.length > 0) setCachedSearch(cacheKey, rest.items);
+        return { items: rest.items };
+      }
+      if (rest.status === 401) {
+        return { items: [], authExpired: true };
+      }
+      if (rest.status === 429) {
+        // If ISRC REST search hit 429, cooldown is now set; do not abort the whole batch
+        // before Pathfinder text tiers get a chance to match the track.
+        if (isIsrcQuery) {
+          return { items: [] };
+        }
         return {
           items: [],
           rateLimited: true,
-          retryAfterMs: Math.min(8000, pf.retryAfterMs || 4000),
+          retryAfterMs: Math.min(8000, rest.retryAfterMs || 4500),
         };
       }
       return { items: [] };
     } catch {
-      // Fall through to REST attempt if not in cooldown
+      return { items: [] };
     }
+  };
+
+  if (!dedupeKey) {
+    return runSearch();
   }
 
-  // ISRC queries (or fallback when Pathfinder errored)
-  if (isSpotifyWebApiInCooldown()) {
-    // Do not throw rateLimited on optional Tier 1 ISRC when REST API is already cooling down;
-    // let subsequent text tiers run via Pathfinder.
-    return { items: [] };
-  }
-
-  try {
-    const rest = await querySpotifyRestSearch(cleanQuery, token, opts.clientToken, fetchImpl);
-    if (rest.ok) {
-      if (rest.items.length > 0) setCachedSearch(cacheKey, rest.items);
-      return { items: rest.items };
-    }
-    if (rest.status === 401) {
-      return { items: [], authExpired: true };
-    }
-    if (rest.status === 429) {
-      // If ISRC REST search hit 429, cooldown is now set; do not abort the whole batch
-      // before Pathfinder text tiers get a chance to match the track.
-      if (isIsrcQuery) {
-        return { items: [] };
-      }
-      return {
-        items: [],
-        rateLimited: true,
-        retryAfterMs: Math.min(8000, rest.retryAfterMs || 4500),
-      };
-    }
-    return { items: [] };
-  } catch {
-    return { items: [] };
-  }
+  const promise = runSearch().finally(() => {
+    inFlightSearchQueries.delete(dedupeKey);
+  });
+  inFlightSearchQueries.set(dedupeKey, promise);
+  return promise;
 }
 
 export async function fetchSpotifyEmbedTrack(

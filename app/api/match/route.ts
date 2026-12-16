@@ -17,7 +17,7 @@ import {
   searchSpotifyCatalog,
   SpotifyRawTrack,
 } from '@/lib/spotify-search';
-import { fetchSpotifyWithFallback } from '@/lib/transfer-helpers';
+import { fetchSpotifyWithFallback, mapWithConcurrency } from '@/lib/transfer-helpers';
 import { CandidateTrack, RankedCandidate, TargetService, YandexTrack } from '@/lib/types';
 
 interface DeezerSearchTrack {
@@ -85,6 +85,7 @@ interface AlbumCacheEntry {
 const ALBUM_CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_ALBUM_CACHE = 400;
 const albumTrackCache = new Map<string, AlbumCacheEntry>();
+const inFlightAlbumSearches = new Map<string, Promise<ProviderSearchResult>>();
 
 function getAlbumCache(key: string): CandidateTrack[] | null {
   const entry = albumTrackCache.get(key);
@@ -141,6 +142,11 @@ async function searchSpotifyAlbumTracks(
     return { items: [] };
   }
 
+  const existing = inFlightAlbumSearches.get(cacheKey);
+  if (existing) return existing;
+
+  const job = (async (): Promise<ProviderSearchResult> => {
+
   const cleanAlb = albumTitle.replace(/[«»"']/g, '').trim();
   const cleanArt = artist.replace(/[«»"']/g, '').trim();
 
@@ -191,6 +197,14 @@ async function searchSpotifyAlbumTracks(
     return { items: allTracks };
   } catch {
     return { items: [] };
+  }
+  })();
+
+  inFlightAlbumSearches.set(cacheKey, job);
+  try {
+    return await job;
+  } finally {
+    inFlightAlbumSearches.delete(cacheKey);
   }
 }
 
@@ -405,43 +419,55 @@ async function searchDeezerAlbumTracks(
   const cached = getAlbumCache(cacheKey);
   if (cached) return { items: cached };
 
+  const existing = inFlightAlbumSearches.get(cacheKey);
+  if (existing) return existing;
+
+  const job = (async (): Promise<ProviderSearchResult> => {
+    try {
+      const q = `${artist} ${albumTitle}`.trim();
+      const res = await fetchWithTimeout(
+        `https://api.deezer.com/search/album?q=${encodeURIComponent(q)}&limit=3`
+      );
+      if (!res.ok) return { items: [] };
+      const data = await res.json();
+      if (data?.error?.code === 4) {
+        return { items: [], rateLimited: true, retryAfterMs: 3500 };
+      }
+
+      const albums = data?.data || [];
+      if (albums.length === 0) return { items: [] };
+
+      const alb = albums[0];
+      const albRes = await fetchWithTimeout(`https://api.deezer.com/album/${alb.id}`);
+      if (!albRes.ok) return { items: [] };
+      const albJson = await albRes.json();
+      if (albJson?.error?.code === 4) {
+        return { items: [], rateLimited: true, retryAfterMs: 3500 };
+      }
+
+      const rawTracks: DeezerSearchTrack[] = albJson?.tracks?.data || [];
+      const mapped = rawTracks.map((t) =>
+        mapDeezerTrack(t, {
+          title: albJson.title || alb.title,
+          cover_big: albJson.cover_big || alb.cover_big,
+          cover_medium: albJson.cover_medium || alb.cover_medium,
+          record_type: albJson.record_type || alb.record_type,
+          release_date: albJson.release_date,
+        })
+      );
+
+      if (mapped.length > 0) setAlbumCache(cacheKey, mapped);
+      return { items: mapped };
+    } catch {
+      return { items: [] };
+    }
+  })();
+
+  inFlightAlbumSearches.set(cacheKey, job);
   try {
-    const q = `${artist} ${albumTitle}`.trim();
-    const res = await fetchWithTimeout(
-      `https://api.deezer.com/search/album?q=${encodeURIComponent(q)}&limit=3`
-    );
-    if (!res.ok) return { items: [] };
-    const data = await res.json();
-    if (data?.error?.code === 4) {
-      return { items: [], rateLimited: true, retryAfterMs: 3500 };
-    }
-
-    const albums = data?.data || [];
-    if (albums.length === 0) return { items: [] };
-
-    const alb = albums[0];
-    const albRes = await fetchWithTimeout(`https://api.deezer.com/album/${alb.id}`);
-    if (!albRes.ok) return { items: [] };
-    const albJson = await albRes.json();
-    if (albJson?.error?.code === 4) {
-      return { items: [], rateLimited: true, retryAfterMs: 3500 };
-    }
-
-    const rawTracks: DeezerSearchTrack[] = albJson?.tracks?.data || [];
-    const mapped = rawTracks.map((t) =>
-      mapDeezerTrack(t, {
-        title: albJson.title || alb.title,
-        cover_big: albJson.cover_big || alb.cover_big,
-        cover_medium: albJson.cover_medium || alb.cover_medium,
-        record_type: albJson.record_type || alb.record_type,
-        release_date: albJson.release_date,
-      })
-    );
-
-    if (mapped.length > 0) setAlbumCache(cacheKey, mapped);
-    return { items: mapped };
-  } catch {
-    return { items: [] };
+    return await job;
+  } finally {
+    inFlightAlbumSearches.delete(cacheKey);
   }
 }
 
@@ -559,7 +585,7 @@ function mergeCandidates(existing: CandidateTrack[], incoming: CandidateTrack[])
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json().catch(() => null);
-    const tracks: YandexTrack[] = Array.isArray(body?.tracks) ? body.tracks.slice(0, 12) : [];
+    const tracks: YandexTrack[] = Array.isArray(body?.tracks) ? body.tracks.slice(0, 24) : [];
     const resolveOdesli = Boolean(body?.resolveOdesli);
     const customQuery = typeof body?.customQuery === 'string' ? body.customQuery.trim() : '';
     const targetService: TargetService = body?.targetService || 'spotify';
@@ -582,12 +608,6 @@ export async function POST(req: NextRequest) {
     }
 
     const expectedProvider = getExpectedCandidateProvider(targetService);
-
-    const results: Array<{
-      trackId: string;
-      ranked: RankedCandidate[];
-      skipped?: boolean;
-    }> = [];
 
     let authError: string | null = null;
     let rateLimited = false;
@@ -615,227 +635,244 @@ export async function POST(req: NextRequest) {
       return searchDeezer(query);
     }
 
-    // Process tracks sequentially inside the small batch so album cache hits & rate limits short-circuit cleanly
-    for (const source of tracks) {
-      if (authError || rateLimited) {
-        results.push({ trackId: source.id, ranked: [], skipped: true });
-        continue;
-      }
+    const workerConcurrency =
+      tracks.length <= 1
+        ? 1
+        : targetService === 'spotify'
+          ? 4
+          : targetService === 'tidal'
+            ? 3
+            : 5;
 
-      const parsed = parseTrackTitleAndVersion(source.title, source.version);
-      const primaryArtist = source.artists[0] || '';
-      const cleanBaseTitle = parsed.baseTitle || source.title;
-      const versionStr = source.version ? ` ${source.version}` : '';
-      const strictQuery = customQuery || `${primaryArtist} ${cleanBaseTitle}${versionStr}`.trim();
-      const broadQuery = customQuery || `${primaryArtist} ${cleanBaseTitle}`.trim();
-
-      const combined: CandidateTrack[] = [];
-      const hasBestExact = () => {
-        if (combined.length === 0) return false;
-        const r = rankCandidates(source, combined);
-        return r[0]?.breakdown.status === 'exact';
-      };
-      const hasStrongCandidate = () => {
-        if (combined.length === 0) return false;
-        const r = rankCandidates(source, combined);
-        const top = r[0];
-        return Boolean(
-          top &&
-            (top.breakdown.status === 'exact' ||
-              (top.breakdown.status === 'review' && top.breakdown.totalScore >= 82))
-        );
-      };
-
-      const checkOutcome = (res: ProviderSearchResult) => {
-        if (res.authExpired) {
-          authError = `Сессия ${targetService === 'spotify' ? 'Spotify' : 'Tidal'} истекла или отклонена. Обновите подключение во вкладке «Перенос».`;
-          return false;
+    const results = await mapWithConcurrency(
+      tracks,
+      workerConcurrency,
+      async (source): Promise<{ trackId: string; ranked: RankedCandidate[]; skipped?: boolean }> => {
+        if (authError || rateLimited) {
+          return { trackId: source.id, ranked: [], skipped: true };
         }
-        if (res.rateLimited) {
-          rateLimited = true;
-          retryAfterMs = Math.max(retryAfterMs, res.retryAfterMs || 4000);
-          return false;
-        }
-        mergeCandidates(combined, res.items);
-        return true;
-      };
 
-      if (!customQuery) {
-        // Tier 1: Exact ISRC search (skipped cleanly on Spotify if v1/search is in cooldown so Pathfinder text search proceeds)
+        const parsed = parseTrackTitleAndVersion(source.title, source.version);
+        const primaryArtist = source.artists[0] || '';
+        const cleanBaseTitle = parsed.baseTitle || source.title;
+        const versionStr = source.version ? ` ${source.version}` : '';
+        const strictQuery = customQuery || `${primaryArtist} ${cleanBaseTitle}${versionStr}`.trim();
+        const broadQuery = customQuery || `${primaryArtist} ${cleanBaseTitle}`.trim();
+
+        const combined: CandidateTrack[] = [];
+        const hasBestExact = () => {
+          if (combined.length === 0) return false;
+          const r = rankCandidates(source, combined);
+          return r[0]?.breakdown.status === 'exact';
+        };
+        const hasStrongCandidate = () => {
+          if (combined.length === 0) return false;
+          const r = rankCandidates(source, combined);
+          const top = r[0];
+          return Boolean(
+            top &&
+              (top.breakdown.status === 'exact' ||
+                (top.breakdown.status === 'review' && top.breakdown.totalScore >= 82))
+          );
+        };
+
+        const checkOutcome = (res: ProviderSearchResult) => {
+          if (res.authExpired) {
+            authError = `Сессия ${targetService === 'spotify' ? 'Spotify' : 'Tidal'} истекла или отклонена. Обновите подключение во вкладке «Перенос».`;
+            return false;
+          }
+          if (res.rateLimited) {
+            rateLimited = true;
+            retryAfterMs = Math.max(retryAfterMs, res.retryAfterMs || 4000);
+            return false;
+          }
+          if (authError || rateLimited) {
+            return false;
+          }
+          mergeCandidates(combined, res.items);
+          return true;
+        };
+
+        if (!customQuery) {
+          // Tier 1 for Tidal: Exact ISRC search (Spotify runs Pathfinder first to avoid /v1/search 429 cooldowns)
+          if (source.isrc && targetService === 'tidal' && targetAuth?.token) {
+            const isrcRes = await runPrimaryTargetSearch(source.isrc);
+            if (!checkOutcome(isrcRes)) {
+              return { trackId: source.id, ranked: [], skipped: true };
+            }
+          }
+
+          // Tier 2: Instant in-memory Album Cache lookup strictly for targetService
+          if (!hasBestExact() && source.albumTitle && primaryArtist) {
+            const cachedAlbum = getAlbumCache(
+              buildAlbumCacheKey(targetService, primaryArtist, source.albumTitle)
+            );
+            if (cachedAlbum) {
+              mergeCandidates(combined, cachedAlbum);
+            }
+          }
+        }
+
+        // Tier 3: Primary query search (uses Spotify Pathfinder GraphQL directly!)
+        if (!hasBestExact()) {
+          const primaryRes = await runPrimaryTargetSearch(strictQuery);
+          if (!checkOutcome(primaryRes)) {
+            return { trackId: source.id, ranked: [], skipped: true };
+          }
+        }
+
+        // Tier 4: Broad artist + baseTitle (without noisy version brackets)
+        if (!hasStrongCandidate() && strictQuery !== broadQuery) {
+          const broadRes = await runPrimaryTargetSearch(broadQuery);
+          if (!checkOutcome(broadRes)) {
+            return { trackId: source.id, ranked: [], skipped: true };
+          }
+        }
+
+        // Tier 4b: Spaced CamelCase artist variant (e.g. "MickeyMouse" -> "Mickey Mouse")
+        const spacedArtist = primaryArtist.replace(/([\p{Ll}])([\p{Lu}])/gu, '$1 $2').trim();
+        if (!customQuery && !hasStrongCandidate() && spacedArtist && spacedArtist !== primaryArtist) {
+          const spacedRes = await runPrimaryTargetSearch(`${spacedArtist} ${cleanBaseTitle}`.trim());
+          if (!checkOutcome(spacedRes)) {
+            return { trackId: source.id, ranked: [], skipped: true };
+          }
+        }
+
+        // Spotify ISRC REST fallback ONLY when Pathfinder did not already yield a strong match
         if (
+          !customQuery &&
+          !hasStrongCandidate() &&
           source.isrc &&
-          ((targetService === 'spotify' && !isSpotifyWebApiInCooldown()) ||
-            targetService === 'tidal') &&
+          targetService === 'spotify' &&
+          targetAuth?.token &&
+          !isSpotifyWebApiInCooldown()
+        ) {
+          const isrcRes = await runPrimaryTargetSearch(`isrc:${source.isrc}`);
+          if (!checkOutcome(isrcRes)) {
+            return { trackId: source.id, ranked: [], skipped: true };
+          }
+        }
+
+        // Tier 5: Album tracklist fetch or scoped field search (skip if already strong match)
+        if (!customQuery && !hasStrongCandidate() && source.albumTitle && primaryArtist) {
+          if (targetService === 'spotify' && targetAuth?.token) {
+            const albRes = await searchSpotifyAlbumTracks(
+              primaryArtist,
+              source.albumTitle,
+              targetAuth.token,
+              targetAuth.clientToken
+            );
+            if (!checkOutcome(albRes)) {
+              return { trackId: source.id, ranked: [], skipped: true };
+            }
+            if (!hasStrongCandidate() && !isSpotifyWebApiInCooldown()) {
+              const scopedRes = await searchSpotifyCatalog(
+                `track:${cleanBaseTitle} artist:${primaryArtist}`,
+                targetAuth.token,
+                { clientToken: targetAuth.clientToken }
+              );
+              if (!checkOutcome(scopedRes)) {
+                return { trackId: source.id, ranked: [], skipped: true };
+              }
+            }
+          } else if (targetService === 'deezer') {
+            const dzAlbRes = await searchDeezerAlbumTracks(primaryArtist, source.albumTitle);
+            if (dzAlbRes.items.length > 0) {
+              mergeCandidates(combined, dzAlbRes.items);
+            }
+          }
+        }
+
+        // Tier 6: Auto-Romanization variants for Cyrillic titles/artists
+        if (
+          !hasStrongCandidate() &&
+          (hasCyrillic(broadQuery) || hasCyrillic(source.title) || hasCyrillic(primaryArtist))
+        ) {
+          const romanVariants = buildRomanizedSearchVariants(broadQuery).slice(0, 2);
+          for (const rv of romanVariants) {
+            const rvRes = await runPrimaryTargetSearch(rv);
+            if (!checkOutcome(rvRes)) break;
+            if (hasStrongCandidate()) break;
+          }
+          if (authError || rateLimited) {
+            return { trackId: source.id, ranked: [], skipped: true };
+          }
+        }
+
+        // Tier 7: Title-only discovery for distinctive titles
+        if (!customQuery && !hasStrongCandidate() && cleanBaseTitle.length >= 5) {
+          const titleOnlyRes = await runPrimaryTargetSearch(cleanBaseTitle);
+          if (!checkOutcome(titleOnlyRes)) {
+            return { trackId: source.id, ranked: [], skipped: true };
+          }
+        }
+
+        // Tier 8: Cross-catalog ISRC / Odesli ID bridge -> always resolve inside targetService catalog
+        if (
+          !customQuery &&
+          !hasStrongCandidate() &&
+          (targetService === 'spotify' || targetService === 'tidal') &&
           targetAuth?.token
         ) {
-          const isrcRes = await runPrimaryTargetSearch(
-            targetService === 'spotify' ? `isrc:${source.isrc}` : source.isrc
-          );
-          if (!checkOutcome(isrcRes)) {
-            results.push({ trackId: source.id, ranked: [], skipped: true });
-            continue;
-          }
-        }
-
-        // Tier 2: Instant in-memory Album Cache lookup strictly for targetService
-        if (!hasBestExact() && source.albumTitle && primaryArtist) {
-          const cachedAlbum = getAlbumCache(
-            buildAlbumCacheKey(targetService, primaryArtist, source.albumTitle)
-          );
-          if (cachedAlbum) {
-            mergeCandidates(combined, cachedAlbum);
-          }
-        }
-      }
-
-      // Tier 3: Primary query search
-      if (!hasBestExact()) {
-        const primaryRes = await runPrimaryTargetSearch(strictQuery);
-        if (!checkOutcome(primaryRes)) {
-          results.push({ trackId: source.id, ranked: [], skipped: true });
-          continue;
-        }
-      }
-
-      // Tier 4: Broad artist + baseTitle (without noisy version brackets)
-      if (!hasStrongCandidate() && strictQuery !== broadQuery) {
-        const broadRes = await runPrimaryTargetSearch(broadQuery);
-        if (!checkOutcome(broadRes)) {
-          results.push({ trackId: source.id, ranked: [], skipped: true });
-          continue;
-        }
-      }
-
-      // Tier 5: Album tracklist fetch or scoped field search (skip if already strong match)
-      if (!customQuery && !hasStrongCandidate() && source.albumTitle && primaryArtist) {
-        if (targetService === 'spotify' && targetAuth?.token) {
-          const albRes = await searchSpotifyAlbumTracks(
-            primaryArtist,
-            source.albumTitle,
-            targetAuth.token,
-            targetAuth.clientToken
-          );
-          if (!checkOutcome(albRes)) {
-            results.push({ trackId: source.id, ranked: [], skipped: true });
-            continue;
-          }
-          if (!hasStrongCandidate() && !isSpotifyWebApiInCooldown()) {
-            const scopedRes = await searchSpotifyCatalog(
-              `track:${cleanBaseTitle} artist:${primaryArtist}`,
-              targetAuth.token,
-              { clientToken: targetAuth.clientToken }
-            );
-            if (!checkOutcome(scopedRes)) {
-              results.push({ trackId: source.id, ranked: [], skipped: true });
-              continue;
-            }
-          }
-        } else if (targetService === 'deezer') {
-          const dzAlbRes = await searchDeezerAlbumTracks(primaryArtist, source.albumTitle);
-          if (dzAlbRes.items.length > 0) {
-            mergeCandidates(combined, dzAlbRes.items);
-          }
-        }
-      }
-
-      // Tier 6: Auto-Romanization variants for Cyrillic titles/artists
-      if (
-        !hasStrongCandidate() &&
-        (hasCyrillic(broadQuery) || hasCyrillic(source.title) || hasCyrillic(primaryArtist))
-      ) {
-        const romanVariants = buildRomanizedSearchVariants(broadQuery).slice(0, 2);
-        for (const rv of romanVariants) {
-          const rvRes = await runPrimaryTargetSearch(rv);
-          if (!checkOutcome(rvRes)) break;
-          if (hasStrongCandidate()) break;
-        }
-        if (authError || rateLimited) {
-          results.push({ trackId: source.id, ranked: [], skipped: true });
-          continue;
-        }
-      }
-
-      // Tier 7: Title-only discovery for distinctive titles (handles collab/different primary artist credit like Schokk vs Oxxxymiron)
-      if (!customQuery && !hasStrongCandidate() && cleanBaseTitle.length >= 5) {
-        const titleOnlyRes = await runPrimaryTargetSearch(cleanBaseTitle);
-        if (!checkOutcome(titleOnlyRes)) {
-          results.push({ trackId: source.id, ranked: [], skipped: true });
-          continue;
-        }
-      }
-
-      // Tier 8: Cross-catalog ISRC / Odesli ID bridge -> always resolve inside targetService catalog (never return Deezer)
-      if (
-        !customQuery &&
-        !hasStrongCandidate() &&
-        (targetService === 'spotify' || targetService === 'tidal') &&
-        targetAuth?.token
-      ) {
-        const dzBridge = await searchDeezer(broadQuery);
-        if (dzBridge.items.length > 0) {
-          const dzTop = rankCandidates(source, dzBridge.items)[0];
-          if (dzTop && dzTop.breakdown.status !== 'missing') {
-            const dzNumericId = dzTop.candidate.platformLinks.deezerId;
-            if (dzNumericId) {
-              const discoveredIsrc = await fetchDeezerTrackIsrc(dzNumericId);
-              if (discoveredIsrc && (targetService !== 'spotify' || !isSpotifyWebApiInCooldown())) {
-                const bridgeRes = await runPrimaryTargetSearch(
-                  targetService === 'spotify' ? `isrc:${discoveredIsrc}` : discoveredIsrc
-                );
-                if (!checkOutcome(bridgeRes)) {
-                  results.push({ trackId: source.id, ranked: [], skipped: true });
-                  continue;
+          const dzBridge = await searchDeezer(broadQuery);
+          if (dzBridge.items.length > 0) {
+            const dzTop = rankCandidates(source, dzBridge.items)[0];
+            if (dzTop && dzTop.breakdown.status !== 'missing') {
+              const dzNumericId = dzTop.candidate.platformLinks.deezerId;
+              if (dzNumericId) {
+                const discoveredIsrc = await fetchDeezerTrackIsrc(dzNumericId);
+                if (discoveredIsrc && (targetService !== 'spotify' || !isSpotifyWebApiInCooldown())) {
+                  const bridgeRes = await runPrimaryTargetSearch(
+                    targetService === 'spotify' ? `isrc:${discoveredIsrc}` : discoveredIsrc
+                  );
+                  if (!checkOutcome(bridgeRes)) {
+                    return { trackId: source.id, ranked: [], skipped: true };
+                  }
                 }
               }
-            }
-            if (combined.length === 0) {
-              const odesliResolved = await enrichWithOdesli(dzTop.candidate);
-              if (targetService === 'spotify' && odesliResolved.platformLinks.spotifyId) {
-                const directRes = await fetchSpotifyTrackById(
-                  odesliResolved.platformLinks.spotifyId,
-                  targetAuth.token,
-                  targetAuth.clientToken
-                );
-                if (!checkOutcome(directRes)) {
-                  results.push({ trackId: source.id, ranked: [], skipped: true });
-                  continue;
-                }
-              } else if (targetService === 'tidal' && odesliResolved.platformLinks.tidalId) {
-                const directRes = await fetchTidalTrackById(
-                  odesliResolved.platformLinks.tidalId,
-                  targetAuth.token,
-                  targetAuth.clientToken,
-                  targetAuth.countryCode || 'US'
-                );
-                if (!checkOutcome(directRes)) {
-                  results.push({ trackId: source.id, ranked: [], skipped: true });
-                  continue;
+              if (combined.length === 0) {
+                const odesliResolved = await enrichWithOdesli(dzTop.candidate);
+                if (targetService === 'spotify' && odesliResolved.platformLinks.spotifyId) {
+                  const directRes = await fetchSpotifyTrackById(
+                    odesliResolved.platformLinks.spotifyId,
+                    targetAuth.token,
+                    targetAuth.clientToken
+                  );
+                  if (!checkOutcome(directRes)) {
+                    return { trackId: source.id, ranked: [], skipped: true };
+                  }
+                } else if (targetService === 'tidal' && odesliResolved.platformLinks.tidalId) {
+                  const directRes = await fetchTidalTrackById(
+                    odesliResolved.platformLinks.tidalId,
+                    targetAuth.token,
+                    targetAuth.clientToken,
+                    targetAuth.countryCode || 'US'
+                  );
+                  if (!checkOutcome(directRes)) {
+                    return { trackId: source.id, ranked: [], skipped: true };
+                  }
                 }
               }
             }
           }
         }
-      }
 
-      // Strict catalog invariant: never return foreign-provider tracks (e.g. Deezer under Spotify)
-      const strictCatalogCandidates = combined.filter((c) => c.provider === expectedProvider);
-      const ranked = rankCandidates(source, strictCatalogCandidates);
-      if (resolveOdesli && ranked.length > 0 && ranked[0].breakdown.status !== 'missing') {
-        ranked[0] = {
-          ...ranked[0],
-          candidate: await enrichWithOdesli(ranked[0].candidate),
+        // Strict catalog invariant: never return foreign-provider tracks
+        const strictCatalogCandidates = combined.filter((c) => c.provider === expectedProvider);
+        const ranked = rankCandidates(source, strictCatalogCandidates);
+        if (resolveOdesli && ranked.length > 0 && ranked[0].breakdown.status !== 'missing') {
+          ranked[0] = {
+            ...ranked[0],
+            candidate: await enrichWithOdesli(ranked[0].candidate),
+          };
+        }
+
+        return {
+          trackId: source.id,
+          ranked: ranked.slice(0, 8),
         };
       }
-
-      results.push({
-        trackId: source.id,
-        ranked: ranked.slice(0, 8),
-      });
-
-      if (targetService === 'spotify' && tracks.length > 1) {
-        await sleep(140);
-      }
-    }
+    );
 
     return NextResponse.json({
       results,

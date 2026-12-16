@@ -259,9 +259,9 @@ export default function TargetConnectPanel({
             </div>
 
             <div className="text-[11px] text-zinc-500">
-              Как добавить в Chrome/Edge: распакуйте ZIP → откройте{' '}
+              Как добавить в Chrome/Edge: откройте{' '}
               <span className="font-mono text-zinc-300">chrome://extensions</span> → включите «Режим
-              разработчика» → перетащите распакованную папку.
+              разработчика» → перетащите скачанный ZIP прямо на страницу (или распакуйте в папку).
             </div>
 
             {extensionSyncHint && (

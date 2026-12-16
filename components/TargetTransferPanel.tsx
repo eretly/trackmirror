@@ -347,7 +347,7 @@ export default function TargetTransferPanel({
       const trackRetryCounts = new Map<string, number>();
       const MAX_TRACK_AUTO_RETRIES = 5;
 
-      const batchSize = 5;
+      const batchSize = targetService === 'deezer' ? 15 : 20;
       for (let i = 0; i < queue.length; i += batchSize) {
         if (abortTransferRef.current || stoppedEarly) break;
 
@@ -707,7 +707,7 @@ export default function TargetTransferPanel({
       setClearStats({ done: 0, total: ids.length, failed: 0 });
       setTransferBanner(null);
 
-      const batchSize = targetService === 'spotify' ? 35 : 15;
+      const batchSize = targetService === 'spotify' ? 40 : 20;
       let removedTotal = 0;
       let failedTotal = 0;
       let stopped = false;
@@ -1092,7 +1092,7 @@ export default function TargetTransferPanel({
                   <div>
                     <div className="font-medium text-zinc-200">Строгий порядок (стоп при ошибке)</div>
                     <div className="text-zinc-500">
-                      Не перескакивает через сбойный трек
+                      Не перескакивает сбойный трек (выкл. = пакетный турбо-перенос)
                     </div>
                   </div>
                 </label>

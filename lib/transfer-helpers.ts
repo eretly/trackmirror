@@ -504,12 +504,184 @@ export function isPlausibleSpotifyWebToken(token: string): boolean {
   return /^[A-Za-z0-9._~+/-]+=*$/.test(cleaned);
 }
 
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  async function runWorker() {
+    while (true) {
+      const current = nextIndex;
+      nextIndex++;
+      if (current >= items.length) break;
+      results[current] = await worker(items[current], current);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
+}
+
+export function chunkArray<T>(items: T[], chunkSize: number): T[][] {
+  if (items.length === 0) return [];
+  const size = Math.max(1, Math.floor(chunkSize));
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+export interface SpotifyFetchOptions {
+  preferClientToken?: boolean;
+  timeoutMs?: number;
+  onClientTokenNeeded?: () => void;
+}
+
+async function runFetchWithOptionalTimeout(
+  url: string,
+  init: RequestInit,
+  fetchImpl: typeof fetch,
+  timeoutMs?: number
+): Promise<Response> {
+  if (!timeoutMs || timeoutMs <= 0) {
+    return fetchImpl(url, { ...init, cache: 'no-store' });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchImpl(url, {
+      ...init,
+      signal: init.signal || controller.signal,
+      cache: 'no-store',
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface SpotifyTokenHint {
+  preferClientToken?: boolean;
+  endpointMode?: 'library' | 'tracks';
+  updatedAt: number;
+}
+
+const SPOTIFY_HINT_TTL_MS = 15 * 60 * 1000;
+const spotifyHintCache = new Map<string, SpotifyTokenHint>();
+
+function getSpotifyHintKey(token: string): string {
+  return token.length > 28 ? token.slice(-28) : token;
+}
+
+export function getSpotifyTokenHint(token: string): SpotifyTokenHint {
+  const key = getSpotifyHintKey(token);
+  const existing = spotifyHintCache.get(key);
+  if (existing && Date.now() - existing.updatedAt < SPOTIFY_HINT_TTL_MS) {
+    return existing;
+  }
+  const fresh: SpotifyTokenHint = { updatedAt: Date.now() };
+  if (spotifyHintCache.size >= 100) {
+    const oldest = spotifyHintCache.keys().next().value;
+    if (oldest) spotifyHintCache.delete(oldest);
+  }
+  spotifyHintCache.set(key, fresh);
+  return fresh;
+}
+
+export function invalidateSpotifyTokenHint(token: string) {
+  spotifyHintCache.delete(getSpotifyHintKey(token));
+}
+
+export interface DeezerGatewaySession {
+  dzUserId: number;
+  apiToken: string;
+  lovedTracksId: string | null;
+  cookieHeader: string;
+  cachedAt: number;
+}
+
+const DEEZER_SESSION_TTL_MS = 4 * 60 * 1000;
+const deezerSessionCache = new Map<string, DeezerGatewaySession>();
+
+export function invalidateDeezerSessionCache(arl: string) {
+  deezerSessionCache.delete(arl);
+}
+
+export async function getOrInitDeezerSession(
+  arl: string,
+  forceRefresh = false,
+  fetchImpl: typeof fetch = fetch
+): Promise<
+  | { ok: true; session: DeezerGatewaySession }
+  | { ok: false; error: string; status: 502 }
+  | { ok: false; authError: string }
+> {
+  if (!forceRefresh) {
+    const cached = deezerSessionCache.get(arl);
+    if (cached && Date.now() - cached.cachedAt < DEEZER_SESSION_TTL_MS) {
+      return { ok: true, session: cached };
+    }
+  }
+
+  const initCall = await callDeezerGatewayWithFetch(
+    'deezer.getUserData',
+    '',
+    `arl=${arl}`,
+    {},
+    fetchImpl
+  );
+  if (!initCall.res.ok) {
+    return {
+      ok: false,
+      error: `Deezer временно недоступен (${initCall.res.status}).`,
+      status: 502,
+    };
+  }
+  const dzUser = initCall.json?.results?.USER;
+  const dzUserId = Number(dzUser?.USER_ID || 0);
+  const apiToken = String(initCall.json?.results?.checkForm || '');
+  const sessionId = initCall.json?.results?.SESSION_ID
+    ? String(initCall.json.results.SESSION_ID)
+    : null;
+  const lovedTracksId = dzUser?.LOVEDTRACKS_ID ? String(dzUser.LOVEDTRACKS_ID) : null;
+  const cookieHeader = mergeSetCookiesToHeader(initCall.setCookies, arl, sessionId);
+
+  if (!dzUserId || !apiToken) {
+    deezerSessionCache.delete(arl);
+    return {
+      ok: false,
+      authError:
+        'Сессия Deezer (arl) недействительна или истекла. Войдите в deezer.com и обновите сессию.',
+    };
+  }
+
+  if (deezerSessionCache.size >= 50) {
+    const oldest = deezerSessionCache.keys().next().value;
+    if (oldest) deezerSessionCache.delete(oldest);
+  }
+  const session: DeezerGatewaySession = {
+    dzUserId,
+    apiToken,
+    lovedTracksId,
+    cookieHeader,
+    cachedAt: Date.now(),
+  };
+  deezerSessionCache.set(arl, session);
+  return { ok: true, session };
+}
+
 export async function fetchSpotifyWithFallback(
   url: string,
   init: RequestInit,
   token: string,
   clientToken?: string | null,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  opts?: SpotifyFetchOptions
 ): Promise<Response> {
   const baseHeaders: Record<string, string> = {
     ...(init.headers as Record<string, string> | undefined),
@@ -520,29 +692,54 @@ export async function fetchSpotifyWithFallback(
   };
   delete baseHeaders['client-token'];
 
-  const firstRes = await fetchImpl(url, {
-    ...init,
-    headers: baseHeaders,
-    cache: 'no-store',
-  });
+  const withClientHeaders: Record<string, string> | null = clientToken
+    ? {
+        ...baseHeaders,
+        'client-token': clientToken,
+        'app-platform': 'WebPlayer',
+        Origin: 'https://open.spotify.com',
+        Referer: 'https://open.spotify.com/',
+      }
+    : null;
+
+  if (opts?.preferClientToken && withClientHeaders) {
+    const preferredRes = await runFetchWithOptionalTimeout(
+      url,
+      { ...init, headers: withClientHeaders },
+      fetchImpl,
+      opts.timeoutMs
+    );
+    if (preferredRes.status !== 400 && preferredRes.status !== 403) {
+      return preferredRes;
+    }
+    const fallbackRes = await runFetchWithOptionalTimeout(
+      url,
+      { ...init, headers: baseHeaders },
+      fetchImpl,
+      opts.timeoutMs
+    );
+    return fallbackRes.ok ? fallbackRes : preferredRes;
+  }
+
+  const firstRes = await runFetchWithOptionalTimeout(
+    url,
+    { ...init, headers: baseHeaders },
+    fetchImpl,
+    opts?.timeoutMs
+  );
 
   if (
-    clientToken &&
+    withClientHeaders &&
     (firstRes.status === 400 || firstRes.status === 401 || firstRes.status === 403)
   ) {
-    const withClientHeaders: Record<string, string> = {
-      ...baseHeaders,
-      'client-token': clientToken,
-      'app-platform': 'WebPlayer',
-      Origin: 'https://open.spotify.com',
-      Referer: 'https://open.spotify.com/',
-    };
-    const secondRes = await fetchImpl(url, {
-      ...init,
-      headers: withClientHeaders,
-      cache: 'no-store',
-    });
+    const secondRes = await runFetchWithOptionalTimeout(
+      url,
+      { ...init, headers: withClientHeaders },
+      fetchImpl,
+      opts?.timeoutMs
+    );
     if (secondRes.ok || (firstRes.status === 400 && secondRes.status !== 400)) {
+      opts?.onClientTokenNeeded?.();
       return secondRes;
     }
   }

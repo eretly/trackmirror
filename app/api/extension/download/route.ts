@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { buildZipArchive, ZipFileEntry } from '@/lib/zip-builder';
 
@@ -12,9 +12,11 @@ export async function GET() {
     for (const fileName of fileNames) {
       if (fileName.startsWith('.')) continue;
       const fullPath = path.join(extDir, fileName);
+      const info = await stat(fullPath);
+      if (!info.isFile()) continue;
       const buf = await readFile(fullPath);
       entries.push({
-        name: `trackmirror-extension/${fileName}`,
+        name: fileName,
         data: new Uint8Array(buf),
       });
     }

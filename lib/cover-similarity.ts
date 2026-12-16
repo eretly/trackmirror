@@ -108,7 +108,17 @@ export function computeCoverVectorSimilarity(vecA: number[], vecB: number[]): nu
   return Math.max(0, Math.min(100, Math.round(combined * 100)));
 }
 
+const MAX_FINGERPRINT_CACHE = 2000;
 const fingerprintCache = new Map<string, number[]>();
+const inFlightVectorLoads = new Map<string, Promise<number[] | null>>();
+
+function setBoundedFingerprint(src: string, vec: number[]) {
+  if (fingerprintCache.size >= MAX_FINGERPRINT_CACHE) {
+    const oldest = fingerprintCache.keys().next().value;
+    if (oldest) fingerprintCache.delete(oldest);
+  }
+  fingerprintCache.set(src, vec);
+}
 
 async function extractCoverVector(src: string): Promise<number[] | null> {
   if (typeof window === 'undefined') return null;
@@ -116,8 +126,24 @@ async function extractCoverVector(src: string): Promise<number[] | null> {
     return fingerprintCache.get(src) || null;
   }
 
-  return new Promise((resolve) => {
+  const existing = inFlightVectorLoads.get(src);
+  if (existing) return existing;
+
+  const loadPromise = new Promise<number[] | null>((resolve) => {
+    let settled = false;
     const img = new Image();
+    const finish = (vec: number[] | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      inFlightVectorLoads.delete(src);
+      resolve(vec);
+    };
+
+    const timer = window.setTimeout(() => finish(null), 2000);
+
     img.crossOrigin = 'anonymous';
     img.referrerPolicy = 'no-referrer';
     img.onload = () => {
@@ -128,7 +154,7 @@ async function extractCoverVector(src: string): Promise<number[] | null> {
         canvas.height = size;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          resolve(null);
+          finish(null);
           return;
         }
         ctx.drawImage(img, 0, 0, size, size);
@@ -137,15 +163,18 @@ async function extractCoverVector(src: string): Promise<number[] | null> {
         for (let i = 0; i < data.length; i += 4) {
           vec.push(data[i] / 255, data[i + 1] / 255, data[i + 2] / 255);
         }
-        fingerprintCache.set(src, vec);
-        resolve(vec);
+        setBoundedFingerprint(src, vec);
+        finish(vec);
       } catch {
-        resolve(null);
+        finish(null);
       }
     };
-    img.onerror = () => resolve(null);
+    img.onerror = () => finish(null);
     img.src = src;
   });
+
+  inFlightVectorLoads.set(src, loadPromise);
+  return loadPromise;
 }
 
 /**

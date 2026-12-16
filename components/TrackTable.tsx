@@ -209,13 +209,13 @@ export default function TrackTable({
 
       {/* Data Table */}
       <div className="overflow-x-auto">
-        <table className="w-full text-left border-collapse">
+        <table className="w-full text-left border-collapse min-w-[580px] sm:min-w-0 sm:table-fixed">
           <thead>
             <tr className="border-b border-white/10 text-[11px] font-semibold text-zinc-400 bg-[#0F1116]">
-              <th className="py-2.5 pl-4 pr-2 w-10 text-right font-mono">#</th>
+              <th className="py-2.5 pl-3 pr-2 w-11 text-right font-mono">#</th>
               <th className="py-2.5 px-3">Трек и версия (Яндекс Музыка)</th>
               {!compact && mode === 'library' && (
-                <th className="py-2.5 px-3 hidden md:table-cell">Альбом и год</th>
+                <th className="py-2.5 px-3 hidden md:table-cell w-48">Альбом и год</th>
               )}
               {mode === 'library' && <th className="py-2.5 px-3 w-28">Доступ в ЯМ</th>}
               {!compact && (
@@ -224,7 +224,15 @@ export default function TrackTable({
                 </th>
               )}
               <th className="py-2.5 px-3">Найденный кандидат</th>
-              <th className="py-2.5 pl-3 pr-4 w-36 text-right">
+              <th
+                className={`py-2.5 pl-2 pr-3 sm:pr-4 text-right whitespace-nowrap ${
+                  compact
+                    ? 'w-[144px] 2xl:w-[212px]'
+                    : mode === 'matching'
+                      ? 'w-[216px]'
+                      : 'w-[152px]'
+                }`}
+              >
                 {mode === 'matching' ? 'Статус / решение' : 'Совпадение'}
               </th>
             </tr>
@@ -250,24 +258,24 @@ export default function TrackTable({
                       isSelected ? 'bg-amber-400/10' : 'hover:bg-white/[0.03]'
                     }`}
                   >
-                    <td className="py-2.5 pl-4 pr-2 text-right font-mono tabular-nums text-zinc-500">
+                    <td className="py-2.5 pl-3 pr-2 text-right font-mono tabular-nums text-zinc-500">
                       {source.index}
                     </td>
 
-                    <td className="py-2.5 px-3">
+                    <td className="py-2.5 px-3 min-w-0">
                       <button
                         type="button"
                         onClick={() => onSelectTrack(source.id)}
                         aria-label={`Открыть инспектор для ${source.artists.join(', ')} — ${source.title}`}
-                        className="flex items-center gap-3 text-left w-full group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
+                        className="flex items-center gap-2.5 text-left w-full min-w-0 group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
                       >
                         <CoverArt
                           src={source.coverUrl}
                           alt={`Обложка ${source.albumTitle || source.title}`}
-                          sizeClass="w-10 h-10"
+                          sizeClass="w-9 h-9"
                         />
-                        <div className="min-w-0">
-                          <div className="font-semibold text-zinc-100 group-hover:text-amber-300 transition-colors truncate max-w-[260px]">
+                        <div className="min-w-0 flex-1 overflow-hidden">
+                          <div className="font-semibold text-zinc-100 group-hover:text-amber-300 transition-colors truncate">
                             {source.title}
                             {source.version &&
                             !source.title.toLowerCase().includes(source.version.toLowerCase()) ? (
@@ -276,7 +284,7 @@ export default function TrackTable({
                               </span>
                             ) : null}
                           </div>
-                          <div className="text-zinc-400 truncate max-w-[260px]">
+                          <div className="text-zinc-400 truncate">
                             {source.artists.join(', ')}
                             {source.contentWarning === 'explicit' ? (
                               <span className="text-zinc-500"> · E</span>
@@ -287,8 +295,8 @@ export default function TrackTable({
                     </td>
 
                     {!compact && mode === 'library' && (
-                      <td className="py-2.5 px-3 hidden md:table-cell text-zinc-300">
-                        <div className="truncate max-w-[200px]">
+                      <td className="py-2.5 px-3 hidden md:table-cell text-zinc-300 min-w-0">
+                        <div className="truncate">
                           {source.albumTitle || <span className="text-zinc-500">Без альбома</span>}
                         </div>
                         <div className="text-[11px] text-zinc-500 font-mono tabular-nums">
@@ -323,12 +331,12 @@ export default function TrackTable({
                       </td>
                     )}
 
-                    <td className="py-2.5 px-3">
+                    <td className="py-2.5 px-3 min-w-0">
                       {bestMatch ? (
                         (() => {
                           const extLink = resolveCandidateExternalLink(bestMatch, targetService);
                           return (
-                            <div className="flex items-center gap-2.5">
+                            <div className="flex items-center gap-2.5 min-w-0">
                               <a
                                 href={extLink.url}
                                 target="_blank"
@@ -352,9 +360,9 @@ export default function TrackTable({
                               <button
                                 type="button"
                                 onClick={() => onSelectTrack(source.id)}
-                                className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
+                                className="min-w-0 flex-1 overflow-hidden text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
                               >
-                                <div className="text-zinc-200 hover:text-amber-300 transition-colors truncate max-w-[210px]">
+                                <div className="text-zinc-200 hover:text-amber-300 transition-colors truncate">
                                   {bestMatch.title}
                                   {bestMatch.version &&
                                   !bestMatch.title
@@ -363,7 +371,7 @@ export default function TrackTable({
                                     <span className="text-zinc-400 ml-1">({bestMatch.version})</span>
                                   ) : null}
                                 </div>
-                                <div className="text-[11px] text-zinc-500 truncate max-w-[210px]">
+                                <div className="text-[11px] text-zinc-500 truncate">
                                   {bestMatch.artists.join(', ')}
                                   {bestMatch.albumTitle ? ` · ${bestMatch.albumTitle}` : ''}
                                   {bestMatch.releaseYear ? ` · ${bestMatch.releaseYear}` : ''}
@@ -376,7 +384,7 @@ export default function TrackTable({
                         <button
                           type="button"
                           onClick={() => onSelectTrack(source.id)}
-                          className="text-left text-zinc-400 hover:text-amber-300 transition-colors"
+                          className="text-left text-zinc-400 hover:text-amber-300 transition-colors truncate max-w-full block"
                         >
                           {breakdown.status === 'pending'
                             ? 'Ожидает сверки'
@@ -387,38 +395,54 @@ export default function TrackTable({
                       )}
                     </td>
 
-                    <td className="py-2.5 pl-3 pr-4 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center justify-end gap-1.5">
+                    <td className="py-2.5 pl-2 pr-3 sm:pr-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center justify-end gap-1">
                         <button
                           type="button"
                           onClick={() => onSelectTrack(source.id)}
-                          className="inline-flex items-center justify-end gap-1.5 font-mono tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded px-1 py-0.5"
+                          title={
+                            breakdown.status === 'review'
+                              ? `Проверить · ${breakdown.totalScore}%`
+                              : breakdown.status === 'exact'
+                                ? `1-в-1 · ${breakdown.totalScore}%`
+                                : undefined
+                          }
+                          className="inline-flex items-center justify-end gap-1 font-mono tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded px-1 py-0.5"
                         >
                           {breakdown.status === 'exact' && (
                             <>
                               <CheckCircle2
-                                className="w-3.5 h-3.5 text-emerald-400"
+                                className="w-3.5 h-3.5 text-emerald-400 shrink-0"
                                 aria-hidden="true"
                               />
                               <span className="text-emerald-400 font-semibold">
-                                1-в-1 · {breakdown.totalScore}%
+                                <span className={compact ? 'hidden 2xl:inline' : ''}>
+                                  1-в-1 ·{' '}
+                                </span>
+                                {breakdown.totalScore}%
                               </span>
                             </>
                           )}
                           {breakdown.status === 'review' && (
                             <>
                               <AlertTriangle
-                                className="w-3.5 h-3.5 text-amber-400"
+                                className="w-3.5 h-3.5 text-amber-400 shrink-0"
                                 aria-hidden="true"
                               />
                               <span className="text-amber-300 font-semibold">
-                                Проверить · {breakdown.totalScore}%
+                                <span className={compact ? 'hidden 2xl:inline' : ''}>
+                                  Проверить ·{' '}
+                                </span>
+                                {breakdown.totalScore}%
                               </span>
                             </>
                           )}
                           {breakdown.status === 'missing' && (
                             <>
-                              <XCircle className="w-3.5 h-3.5 text-red-400" aria-hidden="true" />
+                              <XCircle
+                                className="w-3.5 h-3.5 text-red-400 shrink-0"
+                                aria-hidden="true"
+                              />
                               <span className="text-red-400">
                                 {record.userDecision === 'rejected' ? 'Отброшен' : 'Не найден'}
                               </span>
@@ -426,7 +450,10 @@ export default function TrackTable({
                           )}
                           {breakdown.status === 'pending' && (
                             <>
-                              <Clock className="w-3.5 h-3.5 text-zinc-500" aria-hidden="true" />
+                              <Clock
+                                className="w-3.5 h-3.5 text-zinc-500 shrink-0"
+                                aria-hidden="true"
+                              />
                               <span className="text-zinc-400">В очереди</span>
                             </>
                           )}
@@ -436,13 +463,13 @@ export default function TrackTable({
                           breakdown.status === 'review' &&
                           onConfirmMatch &&
                           onRejectMatch && (
-                            <div className="inline-flex items-center gap-1 ml-1">
+                            <div className="inline-flex items-center gap-1 shrink-0">
                               <button
                                 type="button"
                                 onClick={() => onConfirmMatch(source.id)}
                                 aria-label={`Подтвердить 1-в-1: ${source.title}`}
                                 title="Верно (1-в-1)"
-                                className="p-1 rounded bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500 hover:text-zinc-950 transition-colors"
+                                className="p-1.5 rounded border border-emerald-500/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500 hover:text-zinc-950 transition-colors"
                               >
                                 <Check className="w-3.5 h-3.5" aria-hidden="true" />
                               </button>
@@ -451,7 +478,7 @@ export default function TrackTable({
                                 onClick={() => onRejectMatch(source.id)}
                                 aria-label={`Отбросить в не найдены: ${source.title}`}
                                 title="Отбросить в «Не найдены»"
-                                className="p-1 rounded bg-zinc-800 text-zinc-300 hover:bg-red-500/30 hover:text-red-200 transition-colors"
+                                className="p-1.5 rounded border border-white/10 bg-zinc-800 text-zinc-300 hover:bg-red-500/30 hover:text-red-200 transition-colors"
                               >
                                 <Ban className="w-3.5 h-3.5" aria-hidden="true" />
                               </button>

@@ -35,7 +35,7 @@ import {
   rankCandidates,
   resetForeignCachedRecords,
 } from '@/lib/matcher';
-import { filterEligibleTransferRecords } from '@/lib/transfer-helpers';
+import { chunkArray, filterEligibleTransferRecords } from '@/lib/transfer-helpers';
 import {
   resolvePrimaryFlowAction,
   serviceRequiresSessionForSearch,
@@ -692,184 +692,229 @@ function TrackMirrorWorkbench() {
     setMatchStatusBanner(null);
     setMatchProgress({ done: 0, total: groupedTargets.length });
 
-    const chunkSize = targetService === 'spotify' ? 2 : 3;
+    const chunkSize = targetService === 'tidal' ? 8 : targetService === 'spotify' ? 10 : 12;
+    const batches = chunkArray(groupedTargets, chunkSize);
+    const workerCount = Math.min(batches.length, targetService === 'tidal' ? 2 : 3);
+
     let processed = 0;
     let abortedDueToLimitOrAuth = false;
+    let nextBatchIdx = 0;
+    let activeRateLimitGate: Promise<boolean> | null = null;
 
-    for (let i = 0; i < groupedTargets.length; i += chunkSize) {
-      if (abortMatchingRef.current || abortedDueToLimitOrAuth) break;
+    const coordinatePause = async (waitMs: number, reasonPrefix: string): Promise<boolean> => {
+      if (!activeRateLimitGate) {
+        activeRateLimitGate = waitWithAbortCountdown(waitMs, reasonPrefix).finally(() => {
+          activeRateLimitGate = null;
+        });
+      }
+      return activeRateLimitGate;
+    };
 
-      let pendingBatch = groupedTargets.slice(i, i + chunkSize);
-      let attempt = 0;
-      const maxRetries = 3;
+    const runWorker = async () => {
+      while (!abortMatchingRef.current && !abortedDueToLimitOrAuth) {
+        if (activeRateLimitGate) {
+          const ok = await activeRateLimitGate;
+          if (!ok || abortMatchingRef.current || abortedDueToLimitOrAuth) break;
+        }
 
-      while (pendingBatch.length > 0 && !abortMatchingRef.current) {
-        try {
-          const res = await fetch('/api/match', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              tracks: pendingBatch.map((b) => b.source),
-              resolveOdesli: !activeTargetSession,
-              targetService,
-              targetAuth: activeTargetSession
-                ? {
-                    token: activeTargetSession.token,
-                    clientToken: activeTargetSession.clientToken,
-                    countryCode: activeTargetSession.countryCode,
-                  }
-                : undefined,
-            }),
-          });
+        const batchIdx = nextBatchIdx;
+        nextBatchIdx++;
+        if (batchIdx >= batches.length) break;
 
-          if (!res.ok) {
-            if (res.status === 429 && attempt < maxRetries) {
-              attempt++;
-              const retrySec = Number(res.headers.get('retry-after')) || 4;
-              const ok = await waitWithAbortCountdown(
-                Math.min(15000, Math.max(2500, retrySec * 1000)),
-                'Пауза API (лимит запросов)'
-              );
-              if (!ok) break;
-              continue;
-            }
-            setMatchStatusBanner({
-              type: 'warning',
-              text: `Сервер сверки вернул ошибку (${res.status}). Остальные треки сохранены без пометки «Не найден».`,
+        let pendingBatch = batches[batchIdx];
+        let attempt = 0;
+        const maxRetries = 3;
+
+        while (pendingBatch.length > 0 && !abortMatchingRef.current && !abortedDueToLimitOrAuth) {
+          if (activeRateLimitGate) {
+            const ok = await activeRateLimitGate;
+            if (!ok || abortMatchingRef.current || abortedDueToLimitOrAuth) break;
+          }
+
+          try {
+            const res = await fetch('/api/match', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                tracks: pendingBatch.map((b) => b.source),
+                resolveOdesli: !activeTargetSession,
+                targetService,
+                targetAuth: activeTargetSession
+                  ? {
+                      token: activeTargetSession.token,
+                      clientToken: activeTargetSession.clientToken,
+                      countryCode: activeTargetSession.countryCode,
+                    }
+                  : undefined,
+              }),
             });
-            abortedDueToLimitOrAuth = true;
-            break;
-          }
 
-          const data = await res.json();
-          const batchResults: Array<{
-            trackId: string;
-            ranked: RankedCandidate[];
-            skipped?: boolean;
-          }> = data?.results || [];
-
-          const completedItems = batchResults.filter((item) => !item.skipped);
-          const skippedSet = new Set(
-            batchResults.filter((item) => item.skipped).map((item) => item.trackId)
-          );
-
-          if (completedItems.length > 0) {
-            const enrichedMap = new Map<string, RankedCandidate[]>();
-
-            await Promise.all(
-              completedItems.map(async (item) => {
-                const sourceTrack = pendingBatch.find((b) => b.source.id === item.trackId)?.source;
-                if (!sourceTrack || item.ranked.length === 0) {
-                  enrichedMap.set(item.trackId, item.ranked);
-                  return;
-                }
-
-                const coverScores: Record<string, number | null> = {};
-                await Promise.all(
-                  item.ranked.slice(0, 8).map(async (rc) => {
-                    coverScores[rc.candidate.id] = await computeCoverSimilarity(
-                      sourceTrack.coverUrl,
-                      rc.candidate.coverUrl
-                    );
-                  })
+            if (!res.ok) {
+              if (res.status === 429 && attempt < maxRetries) {
+                attempt++;
+                const retrySec = Number(res.headers.get('retry-after')) || 4;
+                const ok = await coordinatePause(
+                  Math.min(15000, Math.max(2500, retrySec * 1000)),
+                  'Пауза API (лимит запросов)'
                 );
-
-                const reranked = rankCandidates(
-                  sourceTrack,
-                  item.ranked.map((r) => r.candidate),
-                  coverScores
-                );
-                enrichedMap.set(item.trackId, reranked);
-              })
-            );
-
-            const applyMatchUpdates = (list: TrackMatchRecord[]) =>
-              list.map((rec) => {
-                if (!enrichedMap.has(rec.source.id)) return rec;
-                const updatedRanked = enrichedMap.get(rec.source.id) || [];
-                const rejectedSet = new Set(rec.rejectedCandidateIds || []);
-                const filteredRanked = updatedRanked.filter(
-                  (r) => !rejectedSet.has(r.candidate.id)
-                );
-                const best = filteredRanked[0] || null;
-                return {
-                  ...rec,
-                  bestMatch: best ? best.candidate : null,
-                  breakdown: best
-                    ? best.breakdown
-                    : {
-                        ...rec.breakdown,
-                        status: 'missing' as const,
-                        totalScore: 0,
-                        warnings: ['Совпадения на выбранном сервисе не найдены'],
-                      },
-                  alternatives: filteredRanked,
-                  userDecision: null,
-                };
-              });
-
-            workingRecords = applyMatchUpdates(workingRecords);
-            setRecords((prev) => applyMatchUpdates(prev));
-
-            processed += completedItems.length;
-            setMatchProgress({ done: processed, total: groupedTargets.length });
-          }
-
-          if (data?.authError) {
-            setMatchStatusBanner({
-              type: 'error',
-              text: data.authError,
-            });
-            abortedDueToLimitOrAuth = true;
-            break;
-          }
-
-          if (data?.rateLimited || skippedSet.size > 0) {
-            const remainingSkipped = pendingBatch.filter((b) => skippedSet.has(b.source.id));
-            if (remainingSkipped.length > 0 && attempt < maxRetries) {
-              attempt++;
-              const baseDelay = Math.max(3000, Math.min(data?.retryAfterMs || 4000, 10000));
-              const waitMs = Math.min(12000, Math.round(baseDelay * Math.pow(1.3, attempt - 1)));
-              const ok = await waitWithAbortCountdown(waitMs, 'Пауза API (лимит запросов)');
-              if (!ok) break;
-              setMatchStatusBanner(null);
-              pendingBatch = remainingSkipped;
-              continue;
-            } else {
+                if (!ok) break;
+                setMatchStatusBanner(null);
+                continue;
+              }
               setMatchStatusBanner({
                 type: 'warning',
-                text: `Достигнут временный лимит запросов ${targetLabel}. Непроверенные треки сохранены — подождите 20–30 сек и продолжите.`,
+                text: `Сервер сверки вернул ошибку (${res.status}). Остальные треки сохранены без пометки «Не найден».`,
               });
               abortedDueToLimitOrAuth = true;
               break;
             }
-          }
 
-          pendingBatch = [];
-        } catch {
-          if (attempt < maxRetries) {
-            attempt++;
-            const ok = await waitWithAbortCountdown(2500, 'Сбой сети при сверке');
-            if (!ok) break;
-            continue;
+            const data = await res.json();
+            const batchResults: Array<{
+              trackId: string;
+              ranked: RankedCandidate[];
+              skipped?: boolean;
+            }> = data?.results || [];
+
+            const completedItems = batchResults.filter((item) => !item.skipped);
+            const skippedSet = new Set(
+              batchResults.filter((item) => item.skipped).map((item) => item.trackId)
+            );
+
+            if (completedItems.length > 0) {
+              const enrichedMap = new Map<string, RankedCandidate[]>();
+
+              await Promise.all(
+                completedItems.map(async (item) => {
+                  const sourceTrack = pendingBatch.find((b) => b.source.id === item.trackId)?.source;
+                  if (!sourceTrack || item.ranked.length === 0) {
+                    enrichedMap.set(item.trackId, item.ranked);
+                    return;
+                  }
+
+                  const topCand = item.ranked[0];
+                  const secondCand = item.ranked[1];
+                  const scoreGap = topCand
+                    ? topCand.breakdown.totalScore - (secondCand?.breakdown.totalScore || 0)
+                    : 0;
+                  const isClearExact = Boolean(
+                    topCand &&
+                      topCand.breakdown.status === 'exact' &&
+                      topCand.breakdown.totalScore >= 90 &&
+                      (!secondCand || scoreGap >= 12)
+                  );
+                  const isObviousMiss = Boolean(topCand && topCand.breakdown.totalScore < 45);
+                  const coverCandidates =
+                    !sourceTrack.coverUrl || isObviousMiss
+                      ? []
+                      : isClearExact
+                        ? item.ranked.slice(0, 1)
+                        : item.ranked.slice(0, 3);
+
+                  const coverScores: Record<string, number | null> = {};
+                  if (coverCandidates.length > 0) {
+                    await Promise.all(
+                      coverCandidates.map(async (rc) => {
+                        coverScores[rc.candidate.id] = await computeCoverSimilarity(
+                          sourceTrack.coverUrl,
+                          rc.candidate.coverUrl
+                        );
+                      })
+                    );
+                  }
+
+                  const reranked = rankCandidates(
+                    sourceTrack,
+                    item.ranked.map((r) => r.candidate),
+                    coverScores
+                  );
+                  enrichedMap.set(item.trackId, reranked);
+                })
+              );
+
+              const applyMatchUpdates = (list: TrackMatchRecord[]) =>
+                list.map((rec) => {
+                  if (!enrichedMap.has(rec.source.id)) return rec;
+                  const updatedRanked = enrichedMap.get(rec.source.id) || [];
+                  const rejectedSet = new Set(rec.rejectedCandidateIds || []);
+                  const filteredRanked = updatedRanked.filter(
+                    (r) => !rejectedSet.has(r.candidate.id)
+                  );
+                  const best = filteredRanked[0] || null;
+                  return {
+                    ...rec,
+                    bestMatch: best ? best.candidate : null,
+                    breakdown: best
+                      ? best.breakdown
+                      : {
+                          ...rec.breakdown,
+                          status: 'missing' as const,
+                          totalScore: 0,
+                          warnings: ['Совпадения на выбранном сервисе не найдены'],
+                        },
+                    alternatives: filteredRanked,
+                    userDecision: null,
+                  };
+                });
+
+              workingRecords = applyMatchUpdates(workingRecords);
+              setRecords((prev) => applyMatchUpdates(prev));
+
+              processed += completedItems.length;
+              setMatchProgress({ done: processed, total: groupedTargets.length });
+            }
+
+            if (data?.authError) {
+              setMatchStatusBanner({
+                type: 'error',
+                text: data.authError,
+              });
+              abortedDueToLimitOrAuth = true;
+              break;
+            }
+
+            if (data?.rateLimited || skippedSet.size > 0) {
+              const remainingSkipped = pendingBatch.filter((b) => skippedSet.has(b.source.id));
+              if (remainingSkipped.length > 0 && attempt < maxRetries) {
+                attempt++;
+                const baseDelay = Math.max(3000, Math.min(data?.retryAfterMs || 4000, 10000));
+                const waitMs = Math.min(12000, Math.round(baseDelay * Math.pow(1.3, attempt - 1)));
+                const ok = await coordinatePause(waitMs, 'Пауза API (лимит запросов)');
+                if (!ok) break;
+                setMatchStatusBanner(null);
+                pendingBatch = remainingSkipped;
+                continue;
+              } else {
+                setMatchStatusBanner({
+                  type: 'warning',
+                  text: `Достигнут временный лимит запросов ${targetLabel}. Непроверенные треки сохранены — подождите 20–30 сек и продолжите.`,
+                });
+                abortedDueToLimitOrAuth = true;
+                break;
+              }
+            }
+
+            pendingBatch = [];
+          } catch {
+            if (attempt < maxRetries) {
+              attempt++;
+              const ok = await coordinatePause(2500, 'Сбой сети при сверке');
+              if (!ok) break;
+              setMatchStatusBanner(null);
+              continue;
+            }
+            setMatchStatusBanner({
+              type: 'warning',
+              text: 'Сетевая ошибка при сверке пакета. Остальные треки сохранены без потери статуса.',
+            });
+            abortedDueToLimitOrAuth = true;
+            break;
           }
-          setMatchStatusBanner({
-            type: 'warning',
-            text: 'Сетевая ошибка при сверке пакета. Остальные треки сохранены без потери статуса.',
-          });
-          abortedDueToLimitOrAuth = true;
-          break;
         }
       }
+    };
 
-      if (
-        !abortMatchingRef.current &&
-        !abortedDueToLimitOrAuth &&
-        i + chunkSize < groupedTargets.length
-      ) {
-        await new Promise((r) => setTimeout(r, targetService === 'spotify' ? 450 : 250));
-      }
-    }
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
     setIsMatching(false);
     if (processed > 0) {
@@ -1214,7 +1259,7 @@ function TrackMirrorWorkbench() {
         onPrimaryAction={handlePrimaryTopBarAction}
       />
 
-      <main className="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 py-6 space-y-5">
+      <main className="flex-1 max-w-[1320px] w-full mx-auto px-4 sm:px-6 py-6 space-y-5">
         {bridgeNotice && (
           <div className="px-4 py-2.5 rounded-md border border-emerald-500/30 bg-emerald-950/25 text-xs text-emerald-300 flex items-center justify-between gap-3">
             <span className="inline-flex items-center gap-2">
@@ -1443,7 +1488,7 @@ function TrackMirrorWorkbench() {
                         <span>
                           В кэше {targetLabel} осталось{' '}
                           <strong className="text-amber-300">{foreignCachedCount}</strong> совпадений
-                          из чужого каталога (Deezer / iTunes).
+                          из чужого каталога (например, Deezer).
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1513,11 +1558,11 @@ function TrackMirrorWorkbench() {
 
             {records.length > 0 && (
               <div
-                className={`grid gap-6 items-start ${
+                className={`grid gap-5 items-start ${
                   selectedRecord ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'
                 }`}
               >
-                <div className={selectedRecord ? 'lg:col-span-7 xl:col-span-8' : ''}>
+                <div className={selectedRecord ? 'lg:col-span-7 xl:col-span-8 min-w-0' : 'min-w-0'}>
                   <TrackTable
                     mode="matching"
                     records={records}
@@ -1537,7 +1582,7 @@ function TrackMirrorWorkbench() {
                 </div>
 
                 {selectedRecord && (
-                  <div className="lg:col-span-5 xl:col-span-4">
+                  <div className="lg:col-span-5 xl:col-span-4 min-w-0">
                     <TrackInspector
                       key={selectedRecord.source.id}
                       record={selectedRecord}

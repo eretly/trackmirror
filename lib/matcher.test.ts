@@ -22,8 +22,10 @@ import {
 import { computeCoverVectorSimilarity } from './cover-similarity';
 import { generateTidalWebScript, generateCsvExport } from './export-generators';
 import { mergeTracksWithCache } from './library-cache';
+import { GET as downloadExtensionZip } from '../app/api/extension/download/route';
 import {
   buildRetryAndContinueQueue,
+  chunkArray,
   computeTransferHttpRetryDelayMs,
   computeTransferRateLimitDelayMs,
   executeDeezerAddFavorite,
@@ -34,13 +36,18 @@ import {
   extractTrackIdFromUrl,
   fetchSpotifyWithFallback,
   filterEligibleTransferRecords,
+  getOrInitDeezerSession,
+  getSpotifyTokenHint,
   getTransferTargetId,
+  invalidateDeezerSessionCache,
+  invalidateSpotifyTokenHint,
   isDeezerAuthError,
   isDeezerCsrfError,
   isDeezerDataExistsError,
   isDeezerGatewaySuccess,
   isDeezerQuotaError,
   isPlausibleSpotifyWebToken,
+  mapWithConcurrency,
   mergeSetCookiesToHeader,
   parseRetryAfterMs,
   reconcileTransferBatch,
@@ -48,6 +55,7 @@ import {
 } from './transfer-helpers';
 import {
   fetchSpotifyEmbedTrack,
+  getSpotifyWebClientToken,
   isSpotifyWebApiInCooldown,
   mapPathfinderTrackItem,
   resetSpotifySearchStateForTests,
@@ -1908,9 +1916,240 @@ test('resolvePrimaryFlowAction separates matching first and transfer second clea
   );
 });
 
+test('mapWithConcurrency preserves order and bounds parallelism while chunkArray splits cleanly', async () => {
+  assert.deepEqual(chunkArray([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+  assert.deepEqual(chunkArray([], 5), []);
 
+  let active = 0;
+  let maxActive = 0;
+  const inputs = [40, 10, 30, 5, 25, 15, 20];
+  const outputs = await mapWithConcurrency(inputs, 3, async (delayMs, idx) => {
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((r) => setTimeout(r, delayMs));
+    active--;
+    return `${idx}:${delayMs}`;
+  });
 
+  assert.ok(maxActive <= 3 && maxActive >= 2);
+  assert.deepEqual(
+    outputs,
+    inputs.map((v, idx) => `${idx}:${v}`)
+  );
+});
 
+test('Spotify preferClientToken, token deduplication, and Deezer session cache cut redundant calls', async () => {
+  resetSpotifySearchStateForTests();
 
+  // 4 concurrent client-token requests should trigger only 1 HTTP call
+  let clientTokCalls = 0;
+  const mockClientTokFetch = (async () => {
+    clientTokCalls++;
+    await new Promise((r) => setTimeout(r, 15));
+    return new Response(
+      JSON.stringify({ granted_token: { token: 'anon-ct-123', expires_after_seconds: 1800 } }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
 
+  const ctResults = await Promise.all([
+    getSpotifyWebClientToken(mockClientTokFetch),
+    getSpotifyWebClientToken(mockClientTokFetch),
+    getSpotifyWebClientToken(mockClientTokFetch),
+    getSpotifyWebClientToken(mockClientTokFetch),
+  ]);
+  assert.equal(clientTokCalls, 1);
+  assert.deepEqual(ctResults, ['anon-ct-123', 'anon-ct-123', 'anon-ct-123', 'anon-ct-123']);
+
+  // preferClientToken skips initial 400/403 probe round-trip after hint is learned
+  const tok = 'sp-user-token-0123456789abcdefghijklmnopqrstuvwxyz';
+  invalidateSpotifyTokenHint(tok);
+  const hint = getSpotifyTokenHint(tok);
+  let sentRequests = 0;
+  const probeFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    sentRequests++;
+    const hdrs = (init?.headers || {}) as Record<string, string>;
+    if (!hdrs['client-token']) {
+      return new Response('missing client-token', { status: 403 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  const r1 = await fetchSpotifyWithFallback(
+    'https://api.spotify.com/v1/me/tracks',
+    { method: 'PUT' },
+    tok,
+    'ct-xyz',
+    probeFetch,
+    {
+      preferClientToken: hint.preferClientToken,
+      onClientTokenNeeded: () => {
+        hint.preferClientToken = true;
+      },
+    }
+  );
+  assert.equal(r1.status, 200);
+  assert.equal(sentRequests, 2);
+  assert.equal(hint.preferClientToken, true);
+
+  const r2 = await fetchSpotifyWithFallback(
+    'https://api.spotify.com/v1/me/tracks',
+    { method: 'PUT' },
+    tok,
+    'ct-xyz',
+    probeFetch,
+    { preferClientToken: hint.preferClientToken }
+  );
+  assert.equal(r2.status, 200);
+  assert.equal(sentRequests, 3); // only 1 call on second request!
+
+  // Deezer session cache avoids repeating deezer.getUserData across batches
+  const sampleArl = 'z'.repeat(128);
+  invalidateDeezerSessionCache(sampleArl);
+  let dzInitCalls = 0;
+  const dzFetch = (async () => {
+    dzInitCalls++;
+    return new Response(
+      JSON.stringify({
+        error: [],
+        results: {
+          USER: { USER_ID: 777, LOVEDTRACKS_ID: '888' },
+          checkForm: `csrf-${dzInitCalls}`,
+          SESSION_ID: 'sid-1',
+        },
+      }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const s1 = await getOrInitDeezerSession(sampleArl, false, dzFetch);
+  const s2 = await getOrInitDeezerSession(sampleArl, false, dzFetch);
+  assert.equal(dzInitCalls, 1);
+  assert.equal(s1.ok && s1.session.apiToken, 'csrf-1');
+  assert.equal(s2.ok && s2.session.apiToken, 'csrf-1');
+
+  const s3 = await getOrInitDeezerSession(sampleArl, true, dzFetch);
+  assert.equal(dzInitCalls, 2);
+  assert.equal(s3.ok && s3.session.apiToken, 'csrf-2');
+});
+
+test('extension ZIP download places manifest.json and files at root without wrapper folder', async () => {
+  const res = await downloadExtensionZip();
+  assert.equal(res.status, 200);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  // Parse local file headers (0x04034b50) to collect archived entry names
+  const names: string[] = [];
+  let cursor = 0;
+  const decoder = new TextDecoder();
+  while (cursor + 30 <= bytes.length && view.getUint32(cursor, true) === 0x04034b50) {
+    const nameLen = view.getUint16(cursor + 26, true);
+    const extraLen = view.getUint16(cursor + 28, true);
+    const compSize = view.getUint32(cursor + 18, true);
+    const name = decoder.decode(bytes.subarray(cursor + 30, cursor + 30 + nameLen));
+    names.push(name);
+    cursor += 30 + nameLen + extraLen + compSize;
+  }
+
+  assert.ok(names.includes('manifest.json'));
+  assert.ok(names.includes('background.js'));
+  assert.ok(names.includes('bridge.js'));
+  assert.ok(names.every((n) => !n.includes('/')));
+});
+
+test('matcher handles dash vs brackets, vs battle credits, spaced artist names, and cover-verified rebrands without false positives', () => {
+  const baseSource: YandexTrack = {
+    index: 1,
+    id: 'ym-base',
+    albumId: 'alb-base',
+    title: 'Base',
+    version: null,
+    artists: ['Artist'],
+    albumTitle: 'Album',
+    albumVersion: null,
+    releaseYear: 2022,
+    releaseDate: null,
+    durationMs: 180000,
+    coverUrl: null,
+    available: true,
+    unavailableReason: null,
+    contentWarning: null,
+    genre: null,
+    isrc: null,
+    trackPosition: null,
+    likedAt: null,
+  };
+
+  // 1. "(Spin- Off)" / "(Russian ver.)" / "(prod. by ...)" vs "- Spin- Off" / "- Russian ver." / "- prod. by ..."
+  const spinRes = scoreCandidateMatch(
+    { ...baseSource, title: 'Враг среди нас', version: 'Spin- Off', artists: ['Asylllum'], albumTitle: 'Враг среди нас (Spin- Off)', durationMs: 195000 },
+    { id: 'sp-95', provider: 'spotify', title: 'Враг среди нас - Spin- Off', version: null, artists: ['Asylllum'], albumTitle: 'Враг среди нас (Spin- Off)', albumType: 'single', releaseYear: 2022, durationMs: 195000, coverUrl: null, isrc: null, explicit: true, previewUrl: null, platformLinks: {} },
+    96
+  );
+  assert.equal(spinRes.status, 'exact');
+
+  const rusVerRes = scoreCandidateMatch(
+    { ...baseSource, title: 'Soap Lagoon', version: 'Russian ver.', artists: ['Onsa Media'], albumTitle: 'Soap Lagoon (Russian ver.)', durationMs: 223000 },
+    { id: 'sp-407', provider: 'spotify', title: 'Soap Lagoon - Russian ver.', version: null, artists: ['Onsa Media'], albumTitle: 'Soap Lagoon (Russian ver.)', albumType: 'single', releaseYear: 2022, durationMs: 223000, coverUrl: null, isrc: null, explicit: false, previewUrl: null, platformLinks: {} },
+    95
+  );
+  assert.equal(rusVerRes.status, 'exact');
+
+  const prodDashRes = scoreCandidateMatch(
+    { ...baseSource, title: 'Эго', version: 'prod. by spbwaves', artists: ['Lida'], albumTitle: 'Новая рок звезда', durationMs: 142000 },
+    { id: 'sp-473', provider: 'spotify', title: 'Эго - prod. by spbwaves', version: null, artists: ['Lida'], albumTitle: 'Новая рок звезда', albumType: 'album', releaseYear: 2022, durationMs: 142000, coverUrl: null, isrc: null, explicit: true, previewUrl: null, platformLinks: {} },
+    94
+  );
+  assert.equal(prodDashRes.status, 'exact');
+
+  // 2. Space-collapsed artist names ("MickeyMouse" <-> "Mickey Mouse", "skandaWoo" <-> "skanda Woo")
+  const spacedArtistRes = scoreCandidateMatch(
+    { ...baseSource, title: 'Заново', artists: ['MickeyMouse'], albumTitle: 'HellTown', durationMs: 199000 },
+    { id: 'sp-334', provider: 'spotify', title: 'Заново', version: null, artists: ['Mickey Mouse'], albumTitle: 'HellTown', albumType: 'album', releaseYear: 2022, durationMs: 199000, coverUrl: null, isrc: null, explicit: false, previewUrl: null, platformLinks: {} },
+    95
+  );
+  assert.equal(spacedArtistRes.artistScore, 25);
+  assert.equal(spacedArtistRes.status, 'exact');
+
+  // 3. Battle track "(Vs Opponent)" matches when all participants align, and rejects mismatched opponent
+  const battleOk = scoreCandidateMatch(
+    { ...baseSource, title: 'Round 2 (Vs Никита Мастяк)', artists: ['Palmdropov'], albumTitle: 'КУБОК МЦ: ULTIMATE', durationMs: 149000 },
+    { id: 'sp-330', provider: 'spotify', title: 'Round 2 - Vs Palmdropov', version: null, artists: ['Никита Мастяк', 'Palmdropov'], albumTitle: 'КУБОК МЦ: ULTIMATE', albumType: 'album', releaseYear: 2022, durationMs: 149000, coverUrl: null, isrc: null, explicit: true, previewUrl: null, platformLinks: {} },
+    94
+  );
+  assert.equal(battleOk.status, 'exact');
+
+  const battleMismatch = scoreCandidateMatch(
+    { ...baseSource, title: 'Round 1 (vs. KLAVA BRAVO) (prod by haake)', artists: ['Palmdropov'], albumTitle: 'Round 1', durationMs: 128000 },
+    { id: 'sp-329', provider: 'spotify', title: 'Round 1 (prod. by one time)', version: null, artists: ['Palmdropov'], albumTitle: 'КУБОК МЦ: KARMA (BPM)', albumType: 'album', releaseYear: 2022, durationMs: 128000, coverUrl: null, isrc: null, explicit: true, previewUrl: null, platformLinks: {} },
+    40
+  );
+  assert.notEqual(battleMismatch.status, 'exact');
+
+  // 4. Cover-verified artist rebrand (Palyn -> AP$ENT) promotes to exact ONLY with matching album, duration, year & >=90% cover
+  const rebrandOk = scoreCandidateMatch(
+    { ...baseSource, title: 'Основная причина', artists: ['Palyn'], albumTitle: 'Основная причина', releaseYear: 2021, durationMs: 168000 },
+    { id: 'sp-506', provider: 'spotify', title: 'Основная причина', version: null, artists: ['AP$ENT'], albumTitle: 'Основная причина', albumType: 'single', releaseYear: 2021, durationMs: 168000, coverUrl: null, isrc: null, explicit: false, previewUrl: null, platformLinks: {} },
+    95
+  );
+  assert.equal(rebrandOk.status, 'exact');
+
+  // Different artist + different album + different cover ("Ветер перемен": Никита Мастяк vs MC Khovansky) NEVER becomes exact
+  const falseDifferentArtist = scoreCandidateMatch(
+    { ...baseSource, title: 'Ветер перемен', artists: ['Никита Мастяк'], albumTitle: 'Альбом 1', releaseYear: 2019, durationMs: 89000 },
+    { id: 'sp-102', provider: 'spotify', title: 'Ветер перемен', version: null, artists: ['MC Khovansky'], albumTitle: '17 зависимый', albumType: 'album', releaseYear: 2020, durationMs: 89000, coverUrl: null, isrc: null, explicit: true, previewUrl: null, platformLinks: {} },
+    30
+  );
+  assert.notEqual(falseDifferentArtist.status, 'exact');
+
+  // 5. Completely different song from same album ("В туалете клуба" vs "HEARTBREAKER") must never show as 75% review
+  const wrongSongSameAlbum = scoreCandidateMatch(
+    { ...baseSource, title: 'В туалете клуба', artists: ['Neverlove'], albumTitle: 'NU GLAM', releaseYear: 2022, durationMs: 163000 },
+    { id: 'sp-505', provider: 'spotify', title: 'HEARTBREAKER', version: null, artists: ['Neverlove', 'ЛАЗАРУС'], albumTitle: 'NU GLAM', albumType: 'album', releaseYear: 2022, durationMs: 163000, coverUrl: null, isrc: null, explicit: true, previewUrl: null, platformLinks: {} },
+    95
+  );
+  assert.equal(wrongSongSameAlbum.status, 'missing');
+  assert.ok(wrongSongSameAlbum.totalScore <= 35);
+});
 

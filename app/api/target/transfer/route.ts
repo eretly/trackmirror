@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { searchSpotifyCatalog } from '@/lib/spotify-search';
 import {
   callDeezerGatewayWithFetch,
   executeDeezerAddFavorite,
@@ -7,7 +8,11 @@ import {
   extractDeezerArl,
   extractDeezerFavoriteIdsFromResponse,
   fetchSpotifyWithFallback,
-  mergeSetCookiesToHeader,
+  getOrInitDeezerSession,
+  getSpotifyTokenHint,
+  invalidateDeezerSessionCache,
+  invalidateSpotifyTokenHint,
+  mapWithConcurrency,
   parseRetryAfterMs,
 } from '@/lib/transfer-helpers';
 import { TargetService } from '@/lib/types';
@@ -33,6 +38,20 @@ async function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 6500
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal, cache: 'no-store' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function findFallbackDeezerTrackIds(item: TransferItemInput): Promise<string[]> {
   const candidates: string[] = [];
   const pushUnique = (id: string) => {
@@ -42,35 +61,47 @@ async function findFallbackDeezerTrackIds(item: TransferItemInput): Promise<stri
   };
 
   if (item.isrc) {
-    const isrcRes = await fetch(
-      `https://api.deezer.com/track/isrc:${encodeURIComponent(item.isrc)}`,
-      { cache: 'no-store' }
-    );
-    if (isrcRes.ok) {
-      const isrcJson = await isrcRes.json().catch(() => null);
-      if (isrcJson?.id) pushUnique(String(isrcJson.id));
+    try {
+      const isrcRes = await fetchWithTimeout(
+        `https://api.deezer.com/track/isrc:${encodeURIComponent(item.isrc)}`,
+        {},
+        4000
+      );
+      if (isrcRes.ok) {
+        const isrcJson = await isrcRes.json().catch(() => null);
+        if (isrcJson?.id) pushUnique(String(isrcJson.id));
+      }
+    } catch {
+      // ignore timeout
     }
   }
 
   const q = `${item.artist} ${item.title}${item.version ? ` ${item.version}` : ''}`.trim();
   if (q) {
-    const sRes = await fetch(
-      `https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=10`,
-      { cache: 'no-store' }
-    );
-    if (sRes.ok) {
-      const sJson = await sRes.json().catch(() => null);
-      const rows = (sJson?.data || []) as Array<{
-        id?: number | string;
-        duration?: number;
-        readable?: boolean;
-      }>;
-      const sorted = [...rows].sort((a, b) => Number(b.readable !== false) - Number(a.readable !== false));
-      for (const c of sorted) {
-        if (!c?.id) continue;
-        const durOk = !item.durationSec || Math.abs((c.duration || 0) - item.durationSec) <= 4;
-        if (durOk) pushUnique(String(c.id));
+    try {
+      const sRes = await fetchWithTimeout(
+        `https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=10`,
+        {},
+        4500
+      );
+      if (sRes.ok) {
+        const sJson = await sRes.json().catch(() => null);
+        const rows = (sJson?.data || []) as Array<{
+          id?: number | string;
+          duration?: number;
+          readable?: boolean;
+        }>;
+        const sorted = [...rows].sort(
+          (a, b) => Number(b.readable !== false) - Number(a.readable !== false)
+        );
+        for (const c of sorted) {
+          if (!c?.id) continue;
+          const durOk = !item.durationSec || Math.abs((c.duration || 0) - item.durationSec) <= 4;
+          if (durOk) pushUnique(String(c.id));
+        }
       }
+    } catch {
+      // ignore timeout
     }
   }
 
@@ -90,7 +121,9 @@ export async function POST(req: NextRequest) {
     const knownFavoriteIds: string[] | null = Array.isArray(body?.knownFavoriteIds)
       ? body.knownFavoriteIds.map(String)
       : null;
-    const items: TransferItemInput[] = Array.isArray(body?.items) ? body.items.slice(0, 10) : [];
+    const rawItems: TransferItemInput[] = Array.isArray(body?.items) ? body.items : [];
+    const maxItems = service === 'deezer' ? 20 : 25;
+    const items = rawItems.slice(0, maxItems);
 
     if (!service || !rawToken || items.length === 0) {
       return NextResponse.json({ error: 'Некорректные параметры переноса.' }, { status: 400 });
@@ -98,79 +131,120 @@ export async function POST(req: NextRequest) {
 
     if (service === 'spotify') {
       const token = extractBearerToken(rawToken) || rawToken;
+      const hint = getSpotifyTokenHint(token);
 
-      const resolvedIds: Array<{ item: TransferItemInput; spotifyId: string | null }> = [];
-      for (const item of items) {
-        let spId = item.targetId;
-        if (!spId) {
-          const queries = [
-            ...(item.isrc ? [`isrc:${item.isrc}`] : []),
-            `${item.artist} ${item.title}${item.version ? ` ${item.version}` : ''}`.trim(),
-          ];
+      const callSpotifyMedia = async (
+        method: 'GET' | 'PUT' | 'DELETE',
+        libraryUrl: string,
+        tracksUrl: string
+      ): Promise<Response> => {
+        const fetchOpts = {
+          preferClientToken: hint.preferClientToken,
+          timeoutMs: 6500,
+          onClientTokenNeeded: () => {
+            hint.preferClientToken = true;
+            hint.updatedAt = Date.now();
+          },
+        };
+        const firstMode = hint.endpointMode === 'tracks' ? 'tracks' : 'library';
+        const firstUrl = firstMode === 'tracks' ? tracksUrl : libraryUrl;
+        const secondUrl = firstMode === 'tracks' ? libraryUrl : tracksUrl;
+
+        let res = await fetchSpotifyWithFallback(firstUrl, { method }, token, clientToken, fetch, fetchOpts);
+        if (res.status === 400 || res.status === 404) {
+          res = await fetchSpotifyWithFallback(secondUrl, { method }, token, clientToken, fetch, fetchOpts);
+          if (res.ok) {
+            hint.endpointMode = firstMode === 'tracks' ? 'library' : 'tracks';
+            hint.updatedAt = Date.now();
+          }
+        } else if (res.ok && !hint.endpointMode) {
+          hint.endpointMode = firstMode;
+          hint.updatedAt = Date.now();
+        }
+        return res;
+      };
+
+      // Resolve any missing targetIds concurrently using Pathfinder-first catalog search
+      let resolveAuthError = false;
+      let resolveRateLimitMs = 0;
+
+      const resolvedIds = await mapWithConcurrency(
+        items,
+        4,
+        async (item): Promise<{ item: TransferItemInput; spotifyId: string | null }> => {
+          if (item.targetId) return { item, spotifyId: item.targetId };
+          if (resolveAuthError || resolveRateLimitMs > 0) return { item, spotifyId: null };
+
+          const textQuery = `${item.artist} ${item.title}${item.version ? ` ${item.version}` : ''}`.trim();
+          const queries = [textQuery, ...(item.isrc ? [`isrc:${item.isrc}`] : [])].filter(Boolean);
 
           for (const q of queries) {
-            const sRes = await fetchSpotifyWithFallback(
-              `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=6`,
-              { method: 'GET' },
-              token,
-              clientToken
-            );
-            if (sRes.status === 401) {
-              return NextResponse.json({
-                results: [],
-                authError:
-                  'Сессия Spotify истекла (401). Обновите вкладку open.spotify.com и переподключите сессию.',
-              });
+            const searchRes = await searchSpotifyCatalog(q, token, { clientToken });
+            if (searchRes.authExpired) {
+              resolveAuthError = true;
+              return { item, spotifyId: null };
             }
-            if (sRes.status === 429) {
-              return NextResponse.json({
-                results: [],
-                rateLimited: true,
-                retryAfterMs: parseRetryAfterMs(sRes.headers.get('retry-after'), 4000),
-              });
+            if (searchRes.rateLimited) {
+              resolveRateLimitMs = Math.max(resolveRateLimitMs, searchRes.retryAfterMs || 4000);
+              return { item, spotifyId: null };
             }
-            if (sRes.ok) {
-              const sJson = await sRes.json();
-              const cands = sJson?.tracks?.items || [];
-              const match = cands.find(
-                (c: { duration_ms?: number; external_ids?: { isrc?: string } }) => {
-                  const isrcOk = item.isrc && c.external_ids?.isrc === item.isrc;
-                  const durOk =
-                    !item.durationSec ||
-                    Math.abs(Math.round((c.duration_ms || 0) / 1000) - item.durationSec) <= 3;
-                  return isrcOk || durOk;
-                }
-              );
-              if (match?.id) {
-                spId = String(match.id);
-                break;
-              }
+            const match = searchRes.items.find((c) => {
+              const isrcOk = item.isrc && c.isrc === item.isrc;
+              const durOk =
+                !item.durationSec ||
+                Math.abs(Math.round((c.durationMs || 0) / 1000) - item.durationSec) <= 3;
+              return isrcOk || durOk;
+            });
+            if (match?.platformLinks.spotifyId) {
+              return { item, spotifyId: match.platformLinks.spotifyId };
             }
           }
+          return { item, spotifyId: null };
         }
-        resolvedIds.push({ item, spotifyId: spId });
+      );
+
+      if (resolveAuthError) {
+        invalidateSpotifyTokenHint(token);
+        return NextResponse.json({
+          results: [],
+          authError:
+            'Сессия Spotify истекла (401). Обновите вкладку open.spotify.com и переподключите сессию.',
+        });
+      }
+      if (resolveRateLimitMs > 0) {
+        return NextResponse.json({
+          results: [],
+          rateLimited: true,
+          retryAfterMs: resolveRateLimitMs,
+        });
       }
 
-      const validIds = resolvedIds
-        .map((r) => r.spotifyId)
-        .filter((id): id is string => Boolean(id));
+      const validIds = Array.from(
+        new Set(resolvedIds.map((r) => r.spotifyId).filter((id): id is string => Boolean(id)))
+      );
 
       const alreadyLikedSet = new Set<string>();
       if (validIds.length > 0) {
         const uris = validIds.map((id) => `spotify:track:${id}`).join(',');
-        let containsRes = await fetchSpotifyWithFallback(
+        const containsRes = await callSpotifyMedia(
+          'GET',
           `https://api.spotify.com/v1/me/library/contains?uris=${encodeURIComponent(uris)}`,
-          { method: 'GET' },
-          token,
-          clientToken
+          `https://api.spotify.com/v1/me/tracks/contains?ids=${encodeURIComponent(validIds.join(','))}`
         );
-        if (containsRes.status === 400 || containsRes.status === 404) {
-          containsRes = await fetchSpotifyWithFallback(
-            `https://api.spotify.com/v1/me/tracks/contains?ids=${encodeURIComponent(validIds.join(','))}`,
-            { method: 'GET' },
-            token,
-            clientToken
-          );
+        if (containsRes.status === 401) {
+          invalidateSpotifyTokenHint(token);
+          return NextResponse.json({
+            results: [],
+            authError:
+              'Сессия Spotify истекла (401). Обновите вкладку open.spotify.com и переподключите сессию.',
+          });
+        }
+        if (containsRes.status === 429) {
+          return NextResponse.json({
+            results: [],
+            rateLimited: true,
+            retryAfterMs: parseRetryAfterMs(containsRes.headers.get('retry-after'), 4000),
+          });
         }
         if (containsRes.ok) {
           const flags: boolean[] = await containsRes.json();
@@ -180,18 +254,164 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      // Fast bulk mode when strictOrder is off: batch DELETE + batch PUT in 1-2 HTTP requests total
+      if (!strictOrder) {
+        const fastResults: TransferItemResult[] = [];
+        const relikeEntries: Array<{ item: TransferItemInput; spotifyId: string; alreadyLiked: boolean }> = [];
+        const addEntries: Array<{ item: TransferItemInput; spotifyId: string; alreadyLiked: boolean }> = [];
+
+        for (const { item, spotifyId } of resolvedIds) {
+          if (!spotifyId) {
+            fastResults.push({ trackId: item.trackId, status: 'error', error: 'Трек не найден в Spotify' });
+            continue;
+          }
+          const alreadyLiked = alreadyLikedSet.has(spotifyId);
+          if (alreadyLiked && !relikeExisting) {
+            fastResults.push({ trackId: item.trackId, targetId: spotifyId, status: 'skipped' });
+            continue;
+          }
+          if (alreadyLiked && relikeExisting) {
+            relikeEntries.push({ item, spotifyId, alreadyLiked: true });
+          }
+          addEntries.push({ item, spotifyId, alreadyLiked });
+        }
+
+        if (relikeEntries.length > 0) {
+          const delIds = Array.from(new Set(relikeEntries.map((e) => e.spotifyId)));
+          const delUris = delIds.map((id) => `spotify:track:${id}`).join(',');
+          const delRes = await callSpotifyMedia(
+            'DELETE',
+            `https://api.spotify.com/v1/me/library?uris=${encodeURIComponent(delUris)}`,
+            `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(delIds.join(','))}`
+          );
+          if (delRes.status === 401 || delRes.status === 403) {
+            invalidateSpotifyTokenHint(token);
+            return NextResponse.json({
+              results: fastResults,
+              authError:
+                delRes.status === 401
+                  ? 'Сессия Spotify истекла (401). Обновите вкладку open.spotify.com и передайте свежий токен.'
+                  : 'Spotify отклонил изменение медиатеки (403). Обновите страницу open.spotify.com (F5) и переподключите сессию.',
+            });
+          }
+          if (delRes.status === 429) {
+            return NextResponse.json({
+              results: fastResults,
+              rateLimited: true,
+              retryAfterMs: parseRetryAfterMs(delRes.headers.get('retry-after'), 4000),
+            });
+          }
+        }
+
+        if (addEntries.length > 0) {
+          const addIds = addEntries.map((e) => e.spotifyId);
+          const addUris = addIds.map((id) => `spotify:track:${id}`).join(',');
+          const bulkPutRes = await callSpotifyMedia(
+            'PUT',
+            `https://api.spotify.com/v1/me/library?uris=${encodeURIComponent(addUris)}`,
+            `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(addIds.join(','))}`
+          );
+
+          if (bulkPutRes.status === 401 || bulkPutRes.status === 403) {
+            invalidateSpotifyTokenHint(token);
+            return NextResponse.json({
+              results: fastResults,
+              authError:
+                bulkPutRes.status === 401
+                  ? 'Сессия Spotify истекла (401). Обновите вкладку open.spotify.com и передайте свежий токен.'
+                  : 'Spotify отклонил изменение медиатеки (403). Обновите страницу open.spotify.com (F5) и переподключите сессию.',
+            });
+          }
+          if (bulkPutRes.status === 429) {
+            return NextResponse.json({
+              results: fastResults,
+              rateLimited: true,
+              retryAfterMs: parseRetryAfterMs(bulkPutRes.headers.get('retry-after'), 4500),
+            });
+          }
+
+          if (bulkPutRes.ok) {
+            for (const entry of addEntries) {
+              fastResults.push({
+                trackId: entry.item.trackId,
+                targetId: entry.spotifyId,
+                status: entry.alreadyLiked ? 'reliked' : 'transferred',
+              });
+            }
+          } else {
+            // Fallback per-track in parallel if 1 bad ID caused bulk PUT to fail
+            let singleAuthStatus = 0;
+            let singleRateLimitMs = 0;
+            const singleOutcomes = await mapWithConcurrency(addEntries, 4, async (entry) => {
+              if (singleAuthStatus || singleRateLimitMs > 0) return null;
+              const uri = `spotify:track:${entry.spotifyId}`;
+              const putRes = await callSpotifyMedia(
+                'PUT',
+                `https://api.spotify.com/v1/me/library?uris=${encodeURIComponent(uri)}`,
+                `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(entry.spotifyId)}`
+              );
+              if (putRes.status === 401 || putRes.status === 403) {
+                singleAuthStatus = putRes.status;
+                return null;
+              }
+              if (putRes.status === 429) {
+                singleRateLimitMs = Math.max(
+                  singleRateLimitMs,
+                  parseRetryAfterMs(putRes.headers.get('retry-after'), 4500)
+                );
+                return null;
+              }
+              if (putRes.ok) {
+                return {
+                  trackId: entry.item.trackId,
+                  targetId: entry.spotifyId,
+                  status: entry.alreadyLiked ? ('reliked' as const) : ('transferred' as const),
+                };
+              }
+              return {
+                trackId: entry.item.trackId,
+                targetId: entry.spotifyId,
+                status: 'error' as const,
+                error: `Spotify вернул код ${putRes.status}`,
+              };
+            });
+
+            for (const o of singleOutcomes) {
+              if (o) fastResults.push(o);
+            }
+            if (singleAuthStatus) {
+              invalidateSpotifyTokenHint(token);
+              return NextResponse.json({
+                results: fastResults,
+                authError:
+                  singleAuthStatus === 401
+                    ? 'Сессия Spotify истекла (401). Обновите вкладку open.spotify.com и передайте свежий токен.'
+                    : 'Spotify отклонил изменение медиатеки (403). Обновите страницу open.spotify.com (F5) и переподключите сессию.',
+              });
+            }
+            if (singleRateLimitMs > 0) {
+              return NextResponse.json({
+                results: fastResults,
+                rateLimited: true,
+                retryAfterMs: singleRateLimitMs,
+              });
+            }
+          }
+        }
+
+        return NextResponse.json({ results: fastResults });
+      }
+
+      // Strict order path: exact sequential timestamps without artificial sleeps (1 HTTP call per track)
       const results: TransferItemResult[] = [];
       for (const { item, spotifyId } of resolvedIds) {
         if (!spotifyId) {
           const errMsg = 'Трек не найден в Spotify';
           results.push({ trackId: item.trackId, status: 'error', error: errMsg });
-          if (strictOrder) {
-            return NextResponse.json({
-              results,
-              stoppedOnError: { trackId: item.trackId, error: errMsg },
-            });
-          }
-          continue;
+          return NextResponse.json({
+            results,
+            stoppedOnError: { trackId: item.trackId, error: errMsg },
+          });
         }
 
         const alreadyLiked = alreadyLikedSet.has(spotifyId);
@@ -203,19 +423,20 @@ export async function POST(req: NextRequest) {
         const trackUri = `spotify:track:${spotifyId}`;
 
         if (alreadyLiked && relikeExisting) {
-          let delRes = await fetchSpotifyWithFallback(
+          const delRes = await callSpotifyMedia(
+            'DELETE',
             `https://api.spotify.com/v1/me/library?uris=${encodeURIComponent(trackUri)}`,
-            { method: 'DELETE' },
-            token,
-            clientToken
+            `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(spotifyId)}`
           );
-          if (delRes.status === 400 || delRes.status === 404) {
-            delRes = await fetchSpotifyWithFallback(
-              `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(spotifyId)}`,
-              { method: 'DELETE' },
-              token,
-              clientToken
-            );
+          if (delRes.status === 401 || delRes.status === 403) {
+            invalidateSpotifyTokenHint(token);
+            return NextResponse.json({
+              results,
+              authError:
+                delRes.status === 401
+                  ? 'Сессия Spotify истекла (401). Обновите вкладку open.spotify.com и передайте свежий токен.'
+                  : 'Spotify отклонил изменение медиатеки (403). Обновите страницу open.spotify.com (F5) и переподключите сессию.',
+            });
           }
           if (delRes.status === 429) {
             return NextResponse.json({
@@ -224,25 +445,16 @@ export async function POST(req: NextRequest) {
               retryAfterMs: parseRetryAfterMs(delRes.headers.get('retry-after'), 4000),
             });
           }
-          await sleep(160);
         }
 
-        let putRes = await fetchSpotifyWithFallback(
+        const putRes = await callSpotifyMedia(
+          'PUT',
           `https://api.spotify.com/v1/me/library?uris=${encodeURIComponent(trackUri)}`,
-          { method: 'PUT' },
-          token,
-          clientToken
+          `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(spotifyId)}`
         );
-        if (putRes.status === 400 || putRes.status === 404) {
-          putRes = await fetchSpotifyWithFallback(
-            `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(spotifyId)}`,
-            { method: 'PUT' },
-            token,
-            clientToken
-          );
-        }
 
         if (putRes.status === 401) {
+          invalidateSpotifyTokenHint(token);
           return NextResponse.json({
             results,
             authError:
@@ -250,6 +462,7 @@ export async function POST(req: NextRequest) {
           });
         }
         if (putRes.status === 403) {
+          invalidateSpotifyTokenHint(token);
           return NextResponse.json({
             results,
             authError:
@@ -278,14 +491,11 @@ export async function POST(req: NextRequest) {
             status: 'error',
             error: errMsg,
           });
-          if (strictOrder) {
-            return NextResponse.json({
-              results,
-              stoppedOnError: { trackId: item.trackId, error: errMsg },
-            });
-          }
+          return NextResponse.json({
+            results,
+            stoppedOnError: { trackId: item.trackId, error: errMsg },
+          });
         }
-        await sleep(180);
       }
 
       return NextResponse.json({ results });
@@ -306,9 +516,9 @@ export async function POST(req: NextRequest) {
       const existingSet = new Set<string>(knownFavoriteIds || []);
 
       if (!knownFavoriteIds) {
-        const favRes = await fetch(
+        const favRes = await fetchWithTimeout(
           `https://api.tidal.com/v1/users/${encodeURIComponent(userId)}/favorites/ids?countryCode=${encodeURIComponent(countryCode)}`,
-          { headers: baseHeaders, cache: 'no-store' }
+          { headers: baseHeaders }
         );
         if (favRes.status === 401 || favRes.status === 403) {
           return NextResponse.json({
@@ -322,56 +532,235 @@ export async function POST(req: NextRequest) {
         for (const fid of loadedFavorites || []) existingSet.add(fid);
       }
 
-      const results: TransferItemResult[] = [];
-      for (const item of items) {
-        let tidalId = item.targetId;
-        if (!tidalId) {
+      let tidalResolveAuthError = false;
+      let tidalResolveRateLimitMs = 0;
+      const resolvedTidal = await mapWithConcurrency(
+        items,
+        3,
+        async (item): Promise<{ item: TransferItemInput; tidalId: string | null }> => {
+          if (item.targetId) return { item, tidalId: item.targetId };
+          if (tidalResolveAuthError || tidalResolveRateLimitMs > 0) return { item, tidalId: null };
+
           const q = `${item.artist} ${item.title}${item.version ? ` ${item.version}` : ''}`.trim();
-          const sRes = await fetch(
+          const sRes = await fetchWithTimeout(
             `https://api.tidal.com/v1/search/tracks?query=${encodeURIComponent(q)}&limit=8&countryCode=${encodeURIComponent(countryCode)}`,
-            { headers: baseHeaders, cache: 'no-store' }
+            { headers: baseHeaders }
           );
           if (sRes.status === 401 || sRes.status === 403) {
-            return NextResponse.json({
-              results,
-              knownFavoriteIds: loadedFavorites,
-              authError:
-                'Сессия Tidal истекла (401/403). Обновите вкладку listen.tidal.com и переподключите сессию.',
-            });
+            tidalResolveAuthError = true;
+            return { item, tidalId: null };
           }
           if (sRes.status === 429) {
-            return NextResponse.json({
-              results,
-              knownFavoriteIds: loadedFavorites,
-              rateLimited: true,
-              retryAfterMs: parseRetryAfterMs(sRes.headers.get('retry-after'), 4000),
-            });
+            tidalResolveRateLimitMs = Math.max(
+              tidalResolveRateLimitMs,
+              parseRetryAfterMs(sRes.headers.get('retry-after'), 4000)
+            );
+            return { item, tidalId: null };
           }
           if (sRes.ok) {
             const sJson = await sRes.json();
-            const match = (sJson?.items || []).find(
-              (c: { duration?: number; isrc?: string }) => {
-                const isrcOk = item.isrc && c.isrc === item.isrc;
-                const durOk =
-                  !item.durationSec || Math.abs((c.duration || 0) - item.durationSec) <= 3;
-                return isrcOk || durOk;
-              }
+            const match = (sJson?.items || []).find((c: { duration?: number; isrc?: string }) => {
+              const isrcOk = item.isrc && c.isrc === item.isrc;
+              const durOk =
+                !item.durationSec || Math.abs((c.duration || 0) - item.durationSec) <= 3;
+              return isrcOk || durOk;
+            });
+            if (match?.id) return { item, tidalId: String(match.id) };
+          }
+          return { item, tidalId: null };
+        }
+      );
+
+      if (tidalResolveAuthError) {
+        return NextResponse.json({
+          results: [],
+          knownFavoriteIds: loadedFavorites,
+          authError:
+            'Сессия Tidal истекла (401/403). Обновите вкладку listen.tidal.com и переподключите сессию.',
+        });
+      }
+      if (tidalResolveRateLimitMs > 0) {
+        return NextResponse.json({
+          results: [],
+          knownFavoriteIds: loadedFavorites,
+          rateLimited: true,
+          retryAfterMs: tidalResolveRateLimitMs,
+        });
+      }
+
+      if (!strictOrder) {
+        const fastResults: TransferItemResult[] = [];
+        const relikeEntries: Array<{ item: TransferItemInput; tidalId: string; alreadyLiked: boolean }> = [];
+        const addEntries: Array<{ item: TransferItemInput; tidalId: string; alreadyLiked: boolean }> = [];
+
+        for (const { item, tidalId } of resolvedTidal) {
+          if (!tidalId) {
+            fastResults.push({ trackId: item.trackId, status: 'error', error: 'Трек не найден в Tidal' });
+            continue;
+          }
+          const alreadyLiked = existingSet.has(tidalId);
+          if (alreadyLiked && !relikeExisting) {
+            fastResults.push({ trackId: item.trackId, targetId: tidalId, status: 'skipped' });
+            continue;
+          }
+          if (alreadyLiked && relikeExisting) {
+            relikeEntries.push({ item, tidalId, alreadyLiked: true });
+          }
+          addEntries.push({ item, tidalId, alreadyLiked });
+        }
+
+        if (relikeEntries.length > 0) {
+          let delAuth = false;
+          let delRateLimit = 0;
+          await mapWithConcurrency(relikeEntries, 4, async (entry) => {
+            if (delAuth || delRateLimit > 0) return;
+            const delRes = await fetchWithTimeout(
+              `https://api.tidal.com/v1/users/${encodeURIComponent(userId)}/favorites/tracks/${encodeURIComponent(entry.tidalId)}?countryCode=${encodeURIComponent(countryCode)}`,
+              { method: 'DELETE', headers: baseHeaders }
             );
-            if (match?.id) tidalId = String(match.id);
+            if (delRes.status === 401 || delRes.status === 403) delAuth = true;
+            else if (delRes.status === 429) {
+              delRateLimit = Math.max(
+                delRateLimit,
+                parseRetryAfterMs(delRes.headers.get('retry-after'), 4000)
+              );
+            }
+          });
+          if (delAuth) {
+            return NextResponse.json({
+              results: fastResults,
+              knownFavoriteIds: loadedFavorites,
+              authError:
+                'Сессия Tidal истекла или отклонена. Переподключите сессию из вкладки Tidal.',
+            });
+          }
+          if (delRateLimit > 0) {
+            return NextResponse.json({
+              results: fastResults,
+              knownFavoriteIds: loadedFavorites,
+              rateLimited: true,
+              retryAfterMs: delRateLimit,
+            });
           }
         }
 
+        if (addEntries.length > 0) {
+          const allAddIds = addEntries.map((e) => e.tidalId).join(',');
+          const bulkAddRes = await fetchWithTimeout(
+            `https://api.tidal.com/v1/users/${encodeURIComponent(userId)}/favorites/tracks?countryCode=${encodeURIComponent(countryCode)}`,
+            {
+              method: 'POST',
+              headers: {
+                ...baseHeaders,
+                'Content-Type': 'application/x-www-form-urlencoded',
+              },
+              body: `trackIds=${encodeURIComponent(allAddIds)}`,
+            }
+          );
+
+          if (bulkAddRes.status === 401 || bulkAddRes.status === 403) {
+            return NextResponse.json({
+              results: fastResults,
+              knownFavoriteIds: loadedFavorites,
+              authError:
+                'Сессия Tidal истекла или отклонена. Переподключите сессию из вкладки Tidal.',
+            });
+          }
+          if (bulkAddRes.status === 429) {
+            return NextResponse.json({
+              results: fastResults,
+              knownFavoriteIds: loadedFavorites,
+              rateLimited: true,
+              retryAfterMs: parseRetryAfterMs(bulkAddRes.headers.get('retry-after'), 4500),
+            });
+          }
+
+          if (bulkAddRes.ok) {
+            for (const e of addEntries) {
+              existingSet.add(e.tidalId);
+              fastResults.push({
+                trackId: e.item.trackId,
+                targetId: e.tidalId,
+                status: e.alreadyLiked ? 'reliked' : 'transferred',
+              });
+            }
+          } else {
+            let addAuth = false;
+            let addRateLimit = 0;
+            const singleOutcomes = await mapWithConcurrency(addEntries, 3, async (e) => {
+              if (addAuth || addRateLimit > 0) return null;
+              const addRes = await fetchWithTimeout(
+                `https://api.tidal.com/v1/users/${encodeURIComponent(userId)}/favorites/tracks?countryCode=${encodeURIComponent(countryCode)}`,
+                {
+                  method: 'POST',
+                  headers: {
+                    ...baseHeaders,
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                  },
+                  body: `trackIds=${encodeURIComponent(e.tidalId)}`,
+                }
+              );
+              if (addRes.status === 401 || addRes.status === 403) {
+                addAuth = true;
+                return null;
+              }
+              if (addRes.status === 429) {
+                addRateLimit = Math.max(
+                  addRateLimit,
+                  parseRetryAfterMs(addRes.headers.get('retry-after'), 4500)
+                );
+                return null;
+              }
+              if (addRes.ok) {
+                existingSet.add(e.tidalId);
+                return {
+                  trackId: e.item.trackId,
+                  targetId: e.tidalId,
+                  status: e.alreadyLiked ? ('reliked' as const) : ('transferred' as const),
+                };
+              }
+              return {
+                trackId: e.item.trackId,
+                targetId: e.tidalId,
+                status: 'error' as const,
+                error: `Tidal вернул код ${addRes.status}`,
+              };
+            });
+            for (const o of singleOutcomes) {
+              if (o) fastResults.push(o);
+            }
+            if (addAuth) {
+              return NextResponse.json({
+                results: fastResults,
+                knownFavoriteIds: loadedFavorites,
+                authError:
+                  'Сессия Tidal истекла или отклонена. Переподключите сессию из вкладки Tidal.',
+              });
+            }
+            if (addRateLimit > 0) {
+              return NextResponse.json({
+                results: fastResults,
+                knownFavoriteIds: loadedFavorites,
+                rateLimited: true,
+                retryAfterMs: addRateLimit,
+              });
+            }
+          }
+        }
+
+        return NextResponse.json({ results: fastResults, knownFavoriteIds: loadedFavorites });
+      }
+
+      const results: TransferItemResult[] = [];
+      for (const { item, tidalId } of resolvedTidal) {
         if (!tidalId) {
           const errMsg = 'Трек не найден в Tidal';
           results.push({ trackId: item.trackId, status: 'error', error: errMsg });
-          if (strictOrder) {
-            return NextResponse.json({
-              results,
-              knownFavoriteIds: loadedFavorites,
-              stoppedOnError: { trackId: item.trackId, error: errMsg },
-            });
-          }
-          continue;
+          return NextResponse.json({
+            results,
+            knownFavoriteIds: loadedFavorites,
+            stoppedOnError: { trackId: item.trackId, error: errMsg },
+          });
         }
 
         const alreadyLiked = existingSet.has(tidalId);
@@ -381,9 +770,9 @@ export async function POST(req: NextRequest) {
         }
 
         if (alreadyLiked && relikeExisting) {
-          const delRes = await fetch(
+          const delRes = await fetchWithTimeout(
             `https://api.tidal.com/v1/users/${encodeURIComponent(userId)}/favorites/tracks/${encodeURIComponent(tidalId)}?countryCode=${encodeURIComponent(countryCode)}`,
-            { method: 'DELETE', headers: baseHeaders, cache: 'no-store' }
+            { method: 'DELETE', headers: baseHeaders }
           );
           if (delRes.status === 429) {
             return NextResponse.json({
@@ -393,10 +782,10 @@ export async function POST(req: NextRequest) {
               retryAfterMs: parseRetryAfterMs(delRes.headers.get('retry-after'), 4000),
             });
           }
-          await sleep(160);
+          await sleep(35);
         }
 
-        const addRes = await fetch(
+        const addRes = await fetchWithTimeout(
           `https://api.tidal.com/v1/users/${encodeURIComponent(userId)}/favorites/tracks?countryCode=${encodeURIComponent(countryCode)}`,
           {
             method: 'POST',
@@ -405,7 +794,6 @@ export async function POST(req: NextRequest) {
               'Content-Type': 'application/x-www-form-urlencoded',
             },
             body: `trackIds=${encodeURIComponent(tidalId)}`,
-            cache: 'no-store',
           }
         );
 
@@ -441,16 +829,14 @@ export async function POST(req: NextRequest) {
             status: 'error',
             error: errMsg,
           });
-          if (strictOrder) {
-            return NextResponse.json({
-              results,
-              knownFavoriteIds: loadedFavorites,
-              stoppedOnError: { trackId: item.trackId, error: errMsg },
-            });
-          }
+          return NextResponse.json({
+            results,
+            knownFavoriteIds: loadedFavorites,
+            stoppedOnError: { trackId: item.trackId, error: errMsg },
+          });
         }
 
-        await sleep(200);
+        await sleep(45);
       }
 
       return NextResponse.json({ results, knownFavoriteIds: loadedFavorites });
@@ -465,46 +851,14 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      type DeezerInitResult =
-        | { ok: true; dzUserId: number; apiToken: string; lovedTracksId: string | null; cookieHeader: string }
-        | { ok: false; error: string; status: 502 }
-        | { ok: false; authError: string };
-
-      const initSession = async (): Promise<DeezerInitResult> => {
-        const initCall = await callDeezerGatewayWithFetch('deezer.getUserData', '', `arl=${arl}`);
-        if (!initCall.res.ok) {
-          return {
-            ok: false,
-            error: `Deezer временно недоступен (${initCall.res.status}).`,
-            status: 502,
-          };
-        }
-        const dzUser = initCall.json?.results?.USER;
-        const dzUserId = Number(dzUser?.USER_ID || 0);
-        const apiToken = String(initCall.json?.results?.checkForm || '');
-        const sessionId = initCall.json?.results?.SESSION_ID
-          ? String(initCall.json.results.SESSION_ID)
-          : null;
-        const lovedTracksId = dzUser?.LOVEDTRACKS_ID ? String(dzUser.LOVEDTRACKS_ID) : null;
-        const cookieHeader = mergeSetCookiesToHeader(initCall.setCookies, arl, sessionId);
-        if (!dzUserId || !apiToken) {
-          return {
-            ok: false,
-            authError:
-              'Сессия Deezer (arl) недействительна или истекла. Войдите в deezer.com и обновите сессию.',
-          };
-        }
-        return { ok: true, dzUserId, apiToken, lovedTracksId, cookieHeader };
-      };
-
-      const initialSess = await initSession();
+      const initialSess = await getOrInitDeezerSession(arl);
       if (!initialSess.ok) {
         if ('error' in initialSess) {
           return NextResponse.json({ error: initialSess.error }, { status: initialSess.status });
         }
         return NextResponse.json({ results: [], authError: initialSess.authError });
       }
-      let sess = initialSess;
+      let sess = initialSess.session;
 
       let loadedFavorites: string[] | undefined;
       const existingSet = new Set<string>(knownFavoriteIds || []);
@@ -545,9 +899,8 @@ export async function POST(req: NextRequest) {
         }
 
         if (favIds.length === 0) {
-          const pubRes = await fetch(
-            `https://api.deezer.com/user/${encodeURIComponent(String(sess.dzUserId))}/tracks?limit=1000`,
-            { cache: 'no-store' }
+          const pubRes = await fetchWithTimeout(
+            `https://api.deezer.com/user/${encodeURIComponent(String(sess.dzUserId))}/tracks?limit=1000`
           );
           if (pubRes.ok) {
             const pubJson = await pubRes.json().catch(() => null);
@@ -560,31 +913,29 @@ export async function POST(req: NextRequest) {
         for (const fid of favIds) existingSet.add(fid);
       }
 
-      const results: TransferItemResult[] = [];
-      for (const item of items) {
-        const fallbackIds = !item.targetId ? await findFallbackDeezerTrackIds(item) : [];
-        let deezerId = item.targetId || fallbackIds[0] || null;
-
-        if (!deezerId) {
-          const errMsg = 'Трек не найден в Deezer';
-          results.push({ trackId: item.trackId, status: 'error', error: errMsg });
-          if (strictOrder) {
-            return NextResponse.json({
-              results,
-              knownFavoriteIds: loadedFavorites,
-              stoppedOnError: { trackId: item.trackId, error: errMsg },
-            });
-          }
-          continue;
+      const resolvedDeezer = await mapWithConcurrency(
+        items,
+        4,
+        async (item): Promise<{ item: TransferItemInput; deezerId: string | null }> => {
+          if (item.targetId) return { item, deezerId: item.targetId };
+          const fallbackIds = await findFallbackDeezerTrackIds(item);
+          return { item, deezerId: fallbackIds[0] || null };
         }
+      );
 
-        const alreadyLiked = existingSet.has(deezerId);
-        if (alreadyLiked && !relikeExisting) {
-          results.push({ trackId: item.trackId, targetId: deezerId, status: 'skipped' });
-          continue;
-        }
+      // Process a single Deezer track (used sequentially under strictOrder or with concurrency 2 under fast mode)
+      const processOneDeezerTrack = async (
+        item: TransferItemInput,
+        initialDeezerId: string,
+        alreadyLiked: boolean
+      ): Promise<{
+        result?: TransferItemResult;
+        authError?: string;
+        rateLimited?: boolean;
+      }> => {
+        let deezerId = initialDeezerId;
 
-        if (alreadyLiked && relikeExisting) {
+        if (alreadyLiked && relikeExisting && strictOrder) {
           let rmOutcome = await executeDeezerRemoveFavorite(
             [deezerId],
             sess.lovedTracksId,
@@ -592,9 +943,9 @@ export async function POST(req: NextRequest) {
             sess.cookieHeader
           );
           if (rmOutcome.tokenInvalid) {
-            const refreshed = await initSession();
-            if ('dzUserId' in refreshed) {
-              sess = refreshed;
+            const refreshed = await getOrInitDeezerSession(arl, true);
+            if (refreshed.ok) {
+              sess = refreshed.session;
               rmOutcome = await executeDeezerRemoveFavorite(
                 [deezerId],
                 sess.lovedTracksId,
@@ -604,48 +955,32 @@ export async function POST(req: NextRequest) {
             }
           }
           if (rmOutcome.authError) {
-            return NextResponse.json({
-              results,
-              knownFavoriteIds: loadedFavorites,
-              authError: rmOutcome.errorMsg,
-            });
+            invalidateDeezerSessionCache(arl);
+            return { authError: rmOutcome.errorMsg };
           }
           if (rmOutcome.rateLimited) {
-            return NextResponse.json({
-              results,
-              knownFavoriteIds: loadedFavorites,
-              rateLimited: true,
-              retryAfterMs: 15000,
-            });
+            return { rateLimited: true };
           }
-          await sleep(220);
+          await sleep(80);
         }
 
         let outcome = await executeDeezerAddFavorite(deezerId, sess.apiToken, sess.cookieHeader);
 
         if (outcome.authError) {
-          return NextResponse.json({
-            results,
-            knownFavoriteIds: loadedFavorites,
-            authError: outcome.errorMsg,
-          });
+          invalidateDeezerSessionCache(arl);
+          return { authError: outcome.errorMsg };
         }
 
         if (outcome.tokenInvalid) {
-          const refreshed = await initSession();
-          if ('dzUserId' in refreshed) {
-            sess = refreshed;
+          const refreshed = await getOrInitDeezerSession(arl, true);
+          if (refreshed.ok) {
+            sess = refreshed.session;
             outcome = await executeDeezerAddFavorite(deezerId, sess.apiToken, sess.cookieHeader);
           }
         }
 
         if (outcome.rateLimited) {
-          return NextResponse.json({
-            results,
-            knownFavoriteIds: loadedFavorites,
-            rateLimited: true,
-            retryAfterMs: 15000,
-          });
+          return { rateLimited: true };
         }
 
         let treatedAsAlreadyLiked = false;
@@ -658,9 +993,9 @@ export async function POST(req: NextRequest) {
               sess.cookieHeader
             );
             if (rmOutcome2.tokenInvalid) {
-              const refreshed = await initSession();
-              if ('dzUserId' in refreshed) {
-                sess = refreshed;
+              const refreshed = await getOrInitDeezerSession(arl, true);
+              if (refreshed.ok) {
+                sess = refreshed.session;
                 rmOutcome2 = await executeDeezerRemoveFavorite(
                   [deezerId],
                   sess.lovedTracksId,
@@ -670,29 +1005,16 @@ export async function POST(req: NextRequest) {
               }
             }
             if (rmOutcome2.authError) {
-              return NextResponse.json({
-                results,
-                knownFavoriteIds: loadedFavorites,
-                authError: rmOutcome2.errorMsg,
-              });
+              invalidateDeezerSessionCache(arl);
+              return { authError: rmOutcome2.errorMsg };
             }
             if (rmOutcome2.rateLimited) {
-              return NextResponse.json({
-                results,
-                knownFavoriteIds: loadedFavorites,
-                rateLimited: true,
-                retryAfterMs: 15000,
-              });
+              return { rateLimited: true };
             }
-            await sleep(220);
+            await sleep(80);
             outcome = await executeDeezerAddFavorite(deezerId, sess.apiToken, sess.cookieHeader);
             if (outcome.rateLimited) {
-              return NextResponse.json({
-                results,
-                knownFavoriteIds: loadedFavorites,
-                rateLimited: true,
-                retryAfterMs: 15000,
-              });
+              return { rateLimited: true };
             }
             if (outcome.alreadyExists) {
               treatedAsAlreadyLiked = true;
@@ -704,30 +1026,21 @@ export async function POST(req: NextRequest) {
 
         if (treatedAsAlreadyLiked) {
           existingSet.add(deezerId);
-          results.push({ trackId: item.trackId, targetId: deezerId, status: 'skipped' });
-          await sleep(180);
-          continue;
+          return {
+            result: { trackId: item.trackId, targetId: deezerId, status: 'skipped' },
+          };
         }
 
         if (outcome.authError) {
-          return NextResponse.json({
-            results,
-            knownFavoriteIds: loadedFavorites,
-            authError: outcome.errorMsg,
-          });
+          invalidateDeezerSessionCache(arl);
+          return { authError: outcome.errorMsg };
         }
 
-        // Quick retry once on transient Deezer failure, then try alternate playable release IDs
         if (!outcome.ok && !outcome.rateLimited && !outcome.alreadyExists) {
-          await sleep(500);
+          await sleep(250);
           outcome = await executeDeezerAddFavorite(deezerId, sess.apiToken, sess.cookieHeader);
           if (outcome.rateLimited) {
-            return NextResponse.json({
-              results,
-              knownFavoriteIds: loadedFavorites,
-              rateLimited: true,
-              retryAfterMs: 15000,
-            });
+            return { rateLimited: true };
           }
         }
 
@@ -741,12 +1054,7 @@ export async function POST(req: NextRequest) {
               sess.cookieHeader
             );
             if (altOutcome.rateLimited) {
-              return NextResponse.json({
-                results,
-                knownFavoriteIds: loadedFavorites,
-                rateLimited: true,
-                retryAfterMs: 15000,
-              });
+              return { rateLimited: true };
             }
             if (altOutcome.ok) {
               deezerId = altId;
@@ -763,29 +1071,173 @@ export async function POST(req: NextRequest) {
 
         if (outcome.ok) {
           existingSet.add(deezerId);
-          results.push({
-            trackId: item.trackId,
-            targetId: deezerId,
-            status: alreadyLiked ? 'reliked' : 'transferred',
-          });
-        } else {
-          const errMsg = outcome.errorMsg || `Deezer отклонил трек ID ${deezerId}`;
-          results.push({
+          return {
+            result: {
+              trackId: item.trackId,
+              targetId: deezerId,
+              status: alreadyLiked ? 'reliked' : 'transferred',
+            },
+          };
+        }
+
+        return {
+          result: {
             trackId: item.trackId,
             targetId: deezerId,
             status: 'error',
-            error: errMsg,
-          });
-          if (strictOrder) {
+            error: outcome.errorMsg || `Deezer отклонил трек ID ${deezerId}`,
+          },
+        };
+      };
+
+      if (!strictOrder) {
+        const fastResults: TransferItemResult[] = [];
+        const relikeIds: string[] = [];
+        const todoEntries: Array<{ item: TransferItemInput; deezerId: string; alreadyLiked: boolean }> = [];
+
+        for (const { item, deezerId } of resolvedDeezer) {
+          if (!deezerId) {
+            fastResults.push({ trackId: item.trackId, status: 'error', error: 'Трек не найден в Deezer' });
+            continue;
+          }
+          const alreadyLiked = existingSet.has(deezerId);
+          if (alreadyLiked && !relikeExisting) {
+            fastResults.push({ trackId: item.trackId, targetId: deezerId, status: 'skipped' });
+            continue;
+          }
+          if (alreadyLiked && relikeExisting) {
+            relikeIds.push(deezerId);
+          }
+          todoEntries.push({ item, deezerId, alreadyLiked });
+        }
+
+        if (relikeIds.length > 0) {
+          let rmBatch = await executeDeezerRemoveFavorite(
+            relikeIds,
+            sess.lovedTracksId,
+            sess.apiToken,
+            sess.cookieHeader
+          );
+          if (rmBatch.tokenInvalid) {
+            const refreshed = await getOrInitDeezerSession(arl, true);
+            if (refreshed.ok) {
+              sess = refreshed.session;
+              rmBatch = await executeDeezerRemoveFavorite(
+                relikeIds,
+                sess.lovedTracksId,
+                sess.apiToken,
+                sess.cookieHeader
+              );
+            }
+          }
+          if (rmBatch.authError) {
+            invalidateDeezerSessionCache(arl);
             return NextResponse.json({
-              results,
+              results: fastResults,
               knownFavoriteIds: loadedFavorites,
-              stoppedOnError: { trackId: item.trackId, error: errMsg },
+              authError: rmBatch.errorMsg,
+            });
+          }
+          if (rmBatch.rateLimited) {
+            return NextResponse.json({
+              results: fastResults,
+              knownFavoriteIds: loadedFavorites,
+              rateLimited: true,
+              retryAfterMs: 15000,
             });
           }
         }
 
-        await sleep(320);
+        let workerAuthError: string | undefined;
+        let workerRateLimited = false;
+        const outcomes = await mapWithConcurrency(todoEntries, 2, async (entry) => {
+          if (workerAuthError || workerRateLimited) return null;
+          const res = await processOneDeezerTrack(entry.item, entry.deezerId, entry.alreadyLiked);
+          if (res.authError) {
+            workerAuthError = res.authError;
+            return null;
+          }
+          if (res.rateLimited) {
+            workerRateLimited = true;
+            return null;
+          }
+          await sleep(80);
+          return res.result || null;
+        });
+
+        for (const o of outcomes) {
+          if (o) fastResults.push(o);
+        }
+        if (workerAuthError) {
+          return NextResponse.json({
+            results: fastResults,
+            knownFavoriteIds: loadedFavorites,
+            authError: workerAuthError,
+          });
+        }
+        if (workerRateLimited) {
+          return NextResponse.json({
+            results: fastResults,
+            knownFavoriteIds: loadedFavorites,
+            rateLimited: true,
+            retryAfterMs: 15000,
+          });
+        }
+        return NextResponse.json({ results: fastResults, knownFavoriteIds: loadedFavorites });
+      }
+
+      const results: TransferItemResult[] = [];
+      for (const { item, deezerId } of resolvedDeezer) {
+        if (!deezerId) {
+          const errMsg = 'Трек не найден в Deezer';
+          results.push({ trackId: item.trackId, status: 'error', error: errMsg });
+          return NextResponse.json({
+            results,
+            knownFavoriteIds: loadedFavorites,
+            stoppedOnError: { trackId: item.trackId, error: errMsg },
+          });
+        }
+
+        const alreadyLiked = existingSet.has(deezerId);
+        if (alreadyLiked && !relikeExisting) {
+          results.push({ trackId: item.trackId, targetId: deezerId, status: 'skipped' });
+          continue;
+        }
+
+        const stepRes = await processOneDeezerTrack(item, deezerId, alreadyLiked);
+        if (stepRes.authError) {
+          return NextResponse.json({
+            results,
+            knownFavoriteIds: loadedFavorites,
+            authError: stepRes.authError,
+          });
+        }
+        if (stepRes.rateLimited) {
+          return NextResponse.json({
+            results,
+            knownFavoriteIds: loadedFavorites,
+            rateLimited: true,
+            retryAfterMs: 15000,
+          });
+        }
+        if (stepRes.result) {
+          results.push(stepRes.result);
+          if (stepRes.result.status === 'error') {
+            return NextResponse.json({
+              results,
+              knownFavoriteIds: loadedFavorites,
+              stoppedOnError: {
+                trackId: item.trackId,
+                error: stepRes.result.error || `Deezer отклонил трек ID ${deezerId}`,
+              },
+            });
+          }
+          if (stepRes.result.status === 'skipped') {
+            continue;
+          }
+        }
+
+        await sleep(110);
       }
 
       return NextResponse.json({ results, knownFavoriteIds: loadedFavorites });

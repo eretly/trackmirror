@@ -1,9 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { parseYandexTokenInput } from '@/lib/token-parser';
+import { chunkArray, mapWithConcurrency } from '@/lib/transfer-helpers';
 import { YandexTrack } from '@/lib/types';
 
 const YANDEX_API_BASE = 'https://api.music.yandex.net';
 const YANDEX_CLIENT_HEADER = 'YandexMusicAndroid/24023621';
+
+async function fetchYandexWithTimeout(
+  url: string,
+  options: RequestInit,
+  timeoutMs = 8000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal, cache: 'no-store' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 interface YandexRawArtist {
   name?: string;
@@ -76,9 +91,8 @@ export async function POST(req: NextRequest) {
     };
 
     // 1. Account status -> UID
-    const statusRes = await fetch(`${YANDEX_API_BASE}/account/status`, {
+    const statusRes = await fetchYandexWithTimeout(`${YANDEX_API_BASE}/account/status`, {
       headers,
-      cache: 'no-store',
     });
 
     if (statusRes.status === 401 || statusRes.status === 403) {
@@ -109,10 +123,11 @@ export async function POST(req: NextRequest) {
     }
 
     // 2. Fetch liked tracks list
-    const likesRes = await fetch(`${YANDEX_API_BASE}/users/${encodeURIComponent(String(uid))}/likes/tracks`, {
-      headers,
-      cache: 'no-store',
-    });
+    const likesRes = await fetchYandexWithTimeout(
+      `${YANDEX_API_BASE}/users/${encodeURIComponent(String(uid))}/likes/tracks`,
+      { headers },
+      10000
+    );
 
     if (!likesRes.ok) {
       return NextResponse.json(
@@ -135,40 +150,45 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 3. Batch fetch full track metadata in chunks of 250
+    // 3. Parallel batch fetch full track metadata in chunks of 250 (up to 5 concurrent requests)
     const trackMap = new Map<string, YandexRawTrack>();
-    const chunkSize = 250;
+    const chunks = chunkArray(likedItems, 250);
 
-    for (let i = 0; i < likedItems.length; i += chunkSize) {
-      const chunk = likedItems.slice(i, i + chunkSize);
+    const chunkResults = await mapWithConcurrency(chunks, 5, async (chunk) => {
       const trackIds = chunk
         .map((item) => (item.albumId ? `${item.id}:${item.albumId}` : String(item.id)))
         .filter(Boolean);
+
+      if (trackIds.length === 0) return [] as YandexRawTrack[];
 
       const form = new URLSearchParams();
       form.set('track-ids', trackIds.join(','));
       form.set('with-positions', 'true');
 
-      const tracksRes = await fetch(`${YANDEX_API_BASE}/tracks`, {
-        method: 'POST',
-        headers: {
-          ...headers,
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: form.toString(),
-        cache: 'no-store',
-      });
-
-      if (tracksRes.ok) {
+      try {
+        const tracksRes = await fetchYandexWithTimeout(`${YANDEX_API_BASE}/tracks`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: form.toString(),
+        });
+        if (!tracksRes.ok) return [] as YandexRawTrack[];
         const tracksJson = await tracksRes.json();
-        const rawTracks: YandexRawTrack[] = tracksJson?.result || [];
-        for (const t of rawTracks) {
-          if (t.id !== undefined) {
-            trackMap.set(String(t.id), t);
-          }
-          if (t.realId) {
-            trackMap.set(String(t.realId), t);
-          }
+        return (tracksJson?.result || []) as YandexRawTrack[];
+      } catch {
+        return [] as YandexRawTrack[];
+      }
+    });
+
+    for (const rawTracks of chunkResults) {
+      for (const t of rawTracks) {
+        if (t.id !== undefined) {
+          trackMap.set(String(t.id), t);
+        }
+        if (t.realId) {
+          trackMap.set(String(t.realId), t);
         }
       }
     }
